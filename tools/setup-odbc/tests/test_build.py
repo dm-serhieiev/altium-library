@@ -1,4 +1,4 @@
-﻿"""Exercise the actual PowerShell orchestration with a tiny fake build tool.
+"""Exercise the actual PowerShell orchestration with a tiny fake build tool.
 
 These fault-injection tests do not claim to compile Python; build.ps1 separately
 runs real PyInstaller and test_packaging against its candidate before publishing.
@@ -26,7 +26,8 @@ using System.Reflection;
 public class Fake {
     public static int Main(string[] args) {
         string phase;
-        if (args[0] == "-c") phase = args[1].Contains("os.replace") ? "publish" : "version";
+        if (args[0] == "-c") phase = args[1].Contains("os.replace") ? "publish"
+            : args[1].Contains("verify_installer") ? "integrity" : "version";
         else if (args[1] == "pytest") phase = Array.IndexOf(args, "--setup-executable") >= 0 ? "smoke" : "tests";
         else phase = args[1];
         File.AppendAllText(Environment.GetEnvironmentVariable("BUILD_TEST_LOG"), phase + "\n" + String.Join("|", args) + "\n");
@@ -60,7 +61,7 @@ public class Fake {
 @pytest.mark.parametrize("existing,failure", [
     (existing, failure)
     for existing in (False, True)
-    for failure in ("", "venv", "version", "pip", "tests", "PyInstaller", "smoke", "publish")
+    for failure in ("", "venv", "version", "pip", "integrity", "tests", "PyInstaller", "smoke", "publish")
     if not (existing and failure == "venv")
 ])
 def test_build_order_and_publication_preservation(tmp_path, fake_python, existing, failure):
@@ -70,6 +71,9 @@ def test_build_order_and_publication_preservation(tmp_path, fake_python, existin
     shutil.copyfile(Path(__file__).parents[1] / "build.ps1", script)
     (project / "src").mkdir()
     (project / "src" / "run.py").write_text("# entry point", encoding="utf-8")
+    (project / "vendor").mkdir()
+    for filename in ("sqliteodbc_w64.exe", "license.terms", "README.md"):
+        (project / "vendor" / filename).write_bytes(b"fake vendor resource")
     previous = project.parent / "setup-odbc.exe"
     previous.write_bytes(b"previous verified executable")
     if existing:
@@ -81,7 +85,7 @@ def test_build_order_and_publication_preservation(tmp_path, fake_python, existin
     result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Python", str(fake_python)],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45)
     phases = log.read_text(encoding="utf-8").splitlines()[::2]
-    expected = ([] if existing else ["venv"]) + ["version", "pip", "tests", "PyInstaller", "smoke", "publish"]
+    expected = ([] if existing else ["venv"]) + ["version", "pip", "integrity", "tests", "PyInstaller", "smoke", "publish"]
     if failure:
         expected = expected[:expected.index(failure) + 1]
         assert result.returncode != 0
@@ -91,7 +95,9 @@ def test_build_order_and_publication_preservation(tmp_path, fake_python, existin
         assert previous.read_bytes() == b"verified candidate placeholder"
     assert phases == expected
     if "PyInstaller" in phases:
-        assert str(project / "src" / "run.py") in log.read_text(encoding="utf-8")
+        invocation = log.read_text(encoding="utf-8")
+        assert str(project / "src" / "run.py") in invocation
+        assert str(project / "vendor" / "sqliteodbc_w64.exe") + ":vendor" in invocation
     assert not (project / "dist").exists()
     assert not list(project.rglob("*.zip"))
     assert not list((project / "build").glob("candidate-*"))

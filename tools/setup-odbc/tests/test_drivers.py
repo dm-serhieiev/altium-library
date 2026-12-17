@@ -11,7 +11,7 @@ from setup_odbc.errors import SetupError
 @pytest.mark.parametrize("installed", [[], [drivers.Driver(drivers.DEFAULT_DRIVER, 32, "sqlite3odbc.dll")],
                                          [drivers.Driver("Other SQLite Driver", 64, "sqlite3odbc.dll")]])
 def test_missing_exact_64bit_driver(installed):
-    with pytest.raises(SetupError, match="Required 64-bit driver.*sqliteodbc_w64.exe"):
+    with pytest.raises(drivers.DriverUnavailable, match="Required 64-bit driver"):
         drivers.select_driver(drivers.DEFAULT_DRIVER, installed)
 
 
@@ -30,6 +30,46 @@ def test_alias_must_be_exact(name, driver):
 def test_explicit_compatible_alias(driver):
     alias = drivers.Driver("Renamed SQLite3 ODBC Driver", 64, driver.dll)
     assert drivers.select_driver(alias.name, [driver, alias]) == alias
+    assert drivers.select_for_setup(None, [alias]) == alias
+    assert drivers.select_for_setup(None, [alias, driver]) == driver
+    with pytest.raises(drivers.DriverUnavailable):
+        drivers.select_for_setup("Missing SQLite alias", [driver, alias])
+
+
+def test_multiple_aliases_require_explicit_choice(driver):
+    aliases = [drivers.Driver(name, 64, driver.dll) for name in ("SQLite Alias A", "SQLite Alias B")]
+    with pytest.raises(SetupError, match="Multiple compatible"):
+        drivers.select_for_setup(None, aliases)
+
+
+@pytest.mark.parametrize("machine,accepted", [(0x8664, True), (0x14C, False), (0xAA64, False)])
+def test_verify_driver_dll_machine(tmp_path, machine, accepted):
+    dll = tmp_path / "sqlite3odbc.dll"
+    header = bytearray(88)
+    header[:2] = b"MZ"
+    header[60] = 64
+    header[64:68] = b"PE\0\0"
+    header[68:70] = machine.to_bytes(2, "little")
+    header[87] = 0x20
+    dll.write_bytes(header)
+    registration = drivers.Driver(drivers.DEFAULT_DRIVER, 64, str(dll))
+    if accepted:
+        drivers.verify_driver_file(registration)
+    else:
+        with pytest.raises(SetupError, match="not an x64 Windows DLL"):
+            drivers.verify_driver_file(registration)
+
+
+def test_missing_driver_binary_is_a_broken_registration(tmp_path):
+    with pytest.raises(SetupError, match="Cannot read the DLL"):
+        drivers.verify_driver_file(drivers.Driver(drivers.DEFAULT_DRIVER, 64, str(tmp_path / "sqlite3odbc.dll")))
+
+
+def test_orphaned_default_registration_is_not_absence(monkeypatch):
+    monkeypatch.setattr(drivers, "registry_values",
+                        lambda scope, path, bits, **kw: {"driver": "x"} if path.endswith(drivers.DEFAULT_DRIVER) else None)
+    with pytest.raises(SetupError, match="Incomplete 64-bit"):
+        drivers.installed_drivers()
 
 
 @pytest.mark.parametrize("platform,size", [("linux", 8), ("win32", 4)])

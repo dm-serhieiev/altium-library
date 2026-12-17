@@ -82,10 +82,11 @@ config.local.toml
 *.[sS][qQ][lL][iI][tT][eE]3-shm
 *.sync.lock
 
-# Only the two verified Windows applications are intentionally versioned.
+# Verified Windows applications and the pinned upstream ODBC installer.
 *.exe
 !/tools/inventree-sync.exe
 !/tools/setup-odbc.exe
+!/tools/setup-odbc/vendor/sqliteodbc_w64.exe
 
 # Tokens / secrets
 *.token

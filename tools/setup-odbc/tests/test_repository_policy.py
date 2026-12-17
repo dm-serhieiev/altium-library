@@ -32,6 +32,7 @@ def test_dblib_portable_connection_preserved():
 
 @pytest.mark.parametrize("path,ignored", [
     ("tools/setup-odbc.exe", False), ("tools/inventree-sync.exe", False),
+    ("tools/setup-odbc/vendor/sqliteodbc_w64.exe", False), ("tools/setup-odbc/vendor/other.exe", True),
     ("tools/setup-odbc/.venv/pyvenv.cfg", True), ("tools/setup-odbc/build/candidate-x/setup-odbc.exe", True),
     ("tools/setup-odbc/dist/setup-odbc.exe", True), ("tools/setup-odbc/tests/__pycache__/test.pyc", True),
     ("tools/setup-odbc/tests/disposable.sqlite", True),

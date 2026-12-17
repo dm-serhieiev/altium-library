@@ -1,9 +1,11 @@
 """User DSN inspection, narrowly scoped installer calls and verified rollback."""
 
+from collections.abc import Callable
 from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Iterator
 
@@ -14,6 +16,12 @@ from .odbc import connection_string, verify_connection
 
 DSN_NAME = "AltiumComponents"
 UNSAFE_OPTIONS = ("tracefile", "loadext", "attachas", "journalmode", "syncpragma")
+
+
+class DsnStatus(StrEnum):
+    CREATED = "New User DSN created."
+    UPDATED = "Existing DSN updated."
+    UNCHANGED = "Already configured. No changes required."
 
 
 @dataclass(frozen=True)
@@ -95,7 +103,7 @@ class Installer:
 
 
 @contextmanager
-def setup_lock(name: str) -> Iterator[None]:
+def setup_lock(name: str, *, system_wide: bool = False) -> Iterator[None]:
     """Serialize this application's instances. Never block on an abandoned run."""
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = [c.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -106,7 +114,8 @@ def setup_lock(name: str) -> Iterator[None]:
     kernel.ReleaseMutex.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.CreateMutexW(None, False, "Local\\AltiumOdbcSetup-" + name)
+    scope = "Global" if system_wide else "Local"
+    handle = kernel.CreateMutexW(None, False, f"{scope}\\AltiumOdbcSetup-{name}")
     if not handle:
         raise SetupError("Cannot acquire the ODBC setup lock. Check Windows permissions.")
     acquired = False
@@ -128,7 +137,8 @@ def _with_database(previous: Dsn, value: str) -> Dsn:
     return replace(previous, attributes={**previous.attributes, "database": value})
 
 
-def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False) -> str:
+def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False,
+              before_verify: Callable[[], None] | None = None) -> DsnStatus:
     """Caller owns the guarded snapshot. Read-back precedes connection testing."""
     connection_string(name, path)  # validate internal name even when mocked
     with setup_lock(name):
@@ -137,10 +147,12 @@ def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False
         if check_only and not same:
             raise SetupError(f"DSN '{name}' is missing or points to another database. Run without --check-only. No changes made.")
         if same:
+            if before_verify is not None:
+                before_verify()
             verify_connection(name, path)
             if read_dsn(name, driver) != previous:
                 raise SetupError("DSN changed concurrently during verification. No changes made by setup.")
-            return "Already configured. No changes required."
+            return DsnStatus.UNCHANGED
 
         installer = Installer()
         expected = None
@@ -161,6 +173,8 @@ def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False
             installer.database(name, str(path))
             if read_dsn(name, driver) != expected:
                 raise SetupError("ODBC configuration read-back failed: expected settings were not retained.")
+            if before_verify is not None:
+                before_verify()
             verify_connection(name, path)
             if read_dsn(name, driver) != expected:
                 raise SetupError("DSN changed concurrently during verification.")
@@ -184,4 +198,4 @@ def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False
                 except Exception:
                     failure += f" Rollback incomplete; inspect '{name}' in ODBC Data Sources. Concurrent settings were not overwritten."
             raise SetupError(failure) from exc
-        return "New User DSN created." if previous is None else "Existing DSN updated."
+        return DsnStatus.CREATED if previous is None else DsnStatus.UPDATED

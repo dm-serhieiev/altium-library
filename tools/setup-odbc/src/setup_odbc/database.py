@@ -1,17 +1,16 @@
 """Locate and hold an existing SQLite snapshot without permitting writes."""
 
 from contextlib import contextmanager
-import ctypes
-from ctypes import wintypes
 import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import stat
 import sys
-from typing import Iterator, BinaryIO
+from typing import Iterator
 from urllib.parse import quote
 
 from .errors import SetupError
+from .windows_files import open_read_guard
 
 
 def database_path() -> Path:
@@ -50,31 +49,6 @@ def check_sidecars(path: Path) -> None:
                          "SQLite finish normal recovery/cleanup; do not delete journals.")
 
 
-def _open_guard(path: Path) -> BinaryIO:
-    import msvcrt
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                                  ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING: cannot create a file.
-    handle = kernel.CreateFileW(str(path), 0x80000000, 1, None, 3, 0, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-    except BaseException:
-        kernel.CloseHandle(handle)
-        raise
-    try:
-        return os.fdopen(fd, "rb")  # owns the Windows handle from here onward
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 @contextmanager
 def snapshot(path: Path) -> Iterator[None]:
     if ";" in str(path):
@@ -89,7 +63,7 @@ def snapshot(path: Path) -> Iterator[None]:
     if not stat.S_ISREG(info.st_mode):
         raise SetupError(f"SQLite snapshot is not a regular file: {path}")
     try:
-        guard = _open_guard(path)
+        guard = open_read_guard(path)
     except OSError as exc:
         raise SetupError(f"SQLite snapshot is unreadable or in use: {path}. "
                          "Check permissions and close Altium and other database consumers.") from exc

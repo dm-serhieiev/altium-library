@@ -111,6 +111,6 @@ def test_real_guard_prevents_writes_and_replacement(snapshot_path):
 def test_open_error_has_context(snapshot_path, monkeypatch):
     def fail(path):
         raise PermissionError("synthetic")
-    monkeypatch.setattr(database, "_open_guard", fail)
+    monkeypatch.setattr(database, "open_read_guard", fail)
     with pytest.raises(SetupError, match="unreadable or in use"), database.snapshot(snapshot_path):
         pytest.fail("Open failure accepted")

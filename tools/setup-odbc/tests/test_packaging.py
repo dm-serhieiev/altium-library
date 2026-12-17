@@ -1,6 +1,7 @@
 """Real frozen executable tests. Never configure the public DSN."""
 
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -42,12 +43,27 @@ def test_standalone_cli_from_another_cwd(packaged_repo, tmp_path, arguments, cod
     assert result.returncode == code, result.stdout + result.stderr
     assert "Press Enter" not in result.stdout + result.stderr
     assert "Traceback" not in result.stderr
+    assert "\x1b[" not in result.stdout + result.stderr
     if code == 1:
         assert "snapshot not found" in result.stderr
         assert str(root / "database/components.sqlite") in result.stderr
     if code == 0:
-        assert "--check-only" in result.stdout and "--driver-name" in result.stdout
+        assert all(flag in result.stdout for flag in ("--check-only", "--driver-name", "--verbose", "--no-color"))
     assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
+
+def test_candidate_contains_pinned_installer_and_notices(packaged_repo):
+    from PyInstaller.archive.readers import CArchiveReader
+    from setup_odbc.driver_install import INSTALLER_NAME, INSTALLER_SHA256
+
+    _, executable = packaged_repo
+    archive = CArchiveReader(str(executable))
+    entries = {name.replace("\\", "/"): name for name in archive.toc}
+    digest = sha256(archive.extract(entries[f"vendor/{INSTALLER_NAME}"])).hexdigest()
+    assert digest == INSTALLER_SHA256
+    vendor = Path(__file__).resolve().parents[1] / "vendor"
+    for filename in ("license.terms", "README.md"):
+        assert archive.extract(entries[f"vendor/{filename}"]) == (vendor / filename).read_bytes()
 
 
 def test_candidate_rejects_journal_without_driver_or_dsn(packaged_repo, snapshot_path, tmp_path):

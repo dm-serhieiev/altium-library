@@ -1,6 +1,6 @@
 # setup-odbc: developer guide
 
-This independent Python 3.11+ project configures the local Windows x64 `AltiumComponents` User DSN for Altium DbLib. The shipped `../setup-odbc.exe` needs neither Python nor PowerShell. It reads no TOML, imports no `inventree_sync` code, contacts no server and never changes SQLite or Altium files. Its environment, tests, executable and CI build are separate from synchronization.
+This independent Python 3.11+ project configures the local Windows x64 `AltiumComponents` User DSN for Altium DbLib. The shipped `../setup-odbc.exe` contains the SQLite ODBC installer for use when the compatible x64 driver is missing. Setup works without Python, PowerShell or an Internet connection. The driver installer alone requests administrator approval. The original process configures the launching user's DSN.
 
 This is the authoritative ODBC implementation reference. See the [end-user guide](../README.md) for normal operation and the [synchronization reference](../inventree-sync/README.md#altium-integration) for snapshot generation and manual DbLib mappings. Setup always targets `database/components.sqlite`; changing synchronization output in TOML does not change this path.
 
@@ -12,10 +12,11 @@ From the repository root:
 .\tools\setup-odbc.exe
 .\tools\setup-odbc.exe --check-only
 .\tools\setup-odbc.exe --driver-name 'SQLite3 ODBC Driver'
+.\tools\setup-odbc.exe --verbose --no-color
 .\tools\setup-odbc.exe --help
 ```
 
-The DSN is fixed as `AltiumComponents`. `--driver-name` accepts only a compatible installed alias; it does not install a driver. `--check-only` verifies existing state without changing it. No Force override, arbitrary database path or DSN-name argument is public. Exit codes are `0` verified, `1` setup/runtime failure and `2` argument error.
+The DSN is fixed as `AltiumComponents`. `--driver-name` selects an exact compatible installed name and suppresses automatic installation. `--check-only` verifies the existing driver, database and DSN without installing or configuring anything. `--verbose` adds registered SQLite drivers and safe technical diagnostics. `--no-color` and the `NO_COLOR` environment variable disable status colors. Redirected streams and unsupported consoles use plain text. Exit codes are `0` verified, `1` setup/runtime failure and `2` argument error.
 
 ## Layout
 
@@ -26,6 +27,7 @@ tools/
     ├── README.md
     ├── pyproject.toml
     ├── build.ps1
+    ├── vendor/                # original upstream installer and license notices
     ├── .venv/                 # ignored; dev, tests and builds
     ├── build/                 # ignored; unique candidates only
     ├── src/run.py             # frozen console entry point
@@ -35,14 +37,31 @@ tools/
     │   ├── cli.py             # fixed DSN, arguments and summaries
     │   ├── console.py         # Explorer ownership and final Enter prompt
     │   ├── database.py        # executable/source-relative path and read guard
+    │   ├── driver_install.py  # pinned installer, guarded copy and UAC
     │   ├── drivers.py         # read-only registration inspection
     │   ├── dsn.py             # installer APIs, conflicts and rollback
     │   ├── odbc.py            # Unicode ODBC connection and fixed read queries
-    │   └── errors.py
+    │   ├── errors.py
+    │   ├── reporting.py       # status prefixes and console color handling
+    │   └── windows_files.py   # shared read-only file guard
     └── tests/                 # mocks, packaging and opt-in native integration
 ```
 
-Runtime dependencies: Python standard library only (`ctypes`, `winreg`, `pathlib`, `argparse` and supporting modules). `setuptools` builds the package; `pytest` is the test extra and `PyInstaller` the build extra. No `pyodbc`, `pywin32`, driver download or subprocess-based setup is used. PyInstaller's own build dependencies are not application runtime dependencies.
+Runtime uses the Python standard library and Windows APIs. `setuptools` builds the package. `pytest` is the test extra and `PyInstaller` is the build extra. The application needs no package manager or network access at runtime.
+
+## Bundled driver
+
+The original Christian Werner Windows x64 installer and verbatim redistribution notice are tracked in `vendor/`. Version, source, provenance and SHA-256 are recorded in the [vendor notice](vendor/README.md).
+
+The build verifies the installer against `driver_install.INSTALLER_SHA256`. PyInstaller bundles the installer and both notices as data in `vendor/`. In source mode the file resolves from the project directory. A frozen build reads it only from `sys._MEIPASS/vendor/`. The current working directory and files beside the executable cannot override the payload.
+
+Setup checks Windows x64 and guards the SQLite snapshot before inspecting the driver. In both registry views it lists SQLite registrations. It gives precedence to the default x64 registration, then accepts a single compatible alias. Multiple compatible aliases require `--driver-name`. The selected registration must refer to an absolute `sqlite3odbc.dll` path with an x64 PE DLL. A conflicting, incomplete or unreadable registration stops setup. A 32-bit driver alone leaves the required x64 driver missing.
+
+When the default operation finds no compatible driver, a system-wide mutex covers a fresh registry check and installation. Setup copies the installer to its own temporary directory, verifies SHA-256 from a handle that denies writes and deletion, and holds the handle while it launches and waits using `ShellExecuteExW` with `runas` and `/S`. The Windows system directory is the installer's initial working directory. The frozen process restores the ordinary DLL search path before launch. It checks the process exit code, cleans its temporary copy and verifies the default x64 registration again before touching the DSN. Approving UAC under a separate administrator account elevates only the installer. The DSN still belongs to the account that started setup. The mutex coordinates instances of this utility. Independent installers can still change system registrations.
+
+An elevation failure, UAC cancellation, nonzero installer exit or failed driver recheck stops before DSN configuration. A driver installed successfully remains installed if later DSN configuration fails. The existing DSN rollback rules still apply.
+
+To update the bundle, obtain the original x64 package and license from the publisher over HTTPS. Review redistribution terms, record the actual release and SQLite versions, compute SHA-256 and update both the vendor notice and the pinned application digest. Rebuild, verify the packaged resource, and test initial offline installation and repeated execution in a disposable Windows x64 environment.
 
 ## Development and builds
 
@@ -70,7 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-odbc\build.ps1
 
 Frozen execution resolves `Path(sys.executable).resolve().parent / '../database/components.sqlite'`; source execution resolves the same repository layout from the module. Cwd and `config.toml` are irrelevant. A `CreateFileW` read handle with only `FILE_SHARE_READ` is held throughout setup. The header, page size and file length must be plausible; all WAL/SHM/journal entries and inspection errors block setup. No creation, repair, checkpoint, journal deletion or table changes are permitted.
 
-`winreg` reads registrations in both 32-bit and 64-bit views. Only the installed SQLite3 x64 registration whose DLL is `sqlite3odbc.dll` is supported; `--driver-name` permits an explicit compatible alias. Same-name System DSNs, orphaned registrations, another driver/DLL, mismatched views and nonempty `TraceFile`, `LoadExt`, `AttachAs`, `JournalMode` or `SyncPragma` are conflicts. A matching shared User DSN view is allowed. Semicolons in repository paths remain rejected because of the driver's setup parser limitation.
+`winreg` reads registrations in both 32-bit and 64-bit views. Same-name System DSNs, orphaned registrations, another driver/DLL, mismatched views and nonempty `TraceFile`, `LoadExt`, `AttachAs`, `JournalMode` or `SyncPragma` are conflicts. A matching shared User DSN view is allowed. Semicolons in repository paths remain rejected because of the driver's setup parser limitation.
 
 `SQLConfigDataSourceW` (`odbccp32.dll`) creates/removes only a User DSN, with a null GUI handle and a double-null-terminated attribute buffer. Creation first writes the ASCII `DSN` and `NoCreat=1` attributes. `SQLWritePrivateProfileStringW`, scoped by `SQLGetConfigMode`/`SQLSetConfigMode`, writes the Unicode `Database` path without relying on the driver's ANSI setup parser. Updates write only `Database`; rollback can restore its original absence with a null value. Equivalent absolute paths are left unchanged, including other DSN settings.
 
@@ -88,7 +107,7 @@ Primary API references: [ODBC installer configuration](https://learn.microsoft.c
 
 ## Verification
 
-Ordinary tests block native ODBC DLL loading and mock configuration/connection operations. Tests cover failures before and after mutation, complete rollback and concurrent edits, missing previous attributes, Unicode paths, sidecars and sharing guards, DSN conflicts, native signatures/resource cleanup, and build failures preserving the published executable. Packaging tests remove Python from runtime PATH, use unrelated cwd and disposable layouts, and test hidden real Windows consoles for Explorer-style, terminal and CI launching. They never configure `AltiumComponents`.
+Ordinary tests mock UAC, driver installation, ODBC configuration and connections. Coverage includes driver absence and conflicts, embedded resource integrity, Windows and installer exit codes, registration rechecks, reporting, DSN rollback and concurrent edits, Unicode paths, sidecars and candidate build failures. Packaging tests verify the actual installer and notice bytes in the onefile archive. They also remove Python from runtime PATH, use disposable layouts and exercise Windows console ownership. They never configure `AltiumComponents`.
 
 Optional installed-driver integration:
 
@@ -99,3 +118,5 @@ Optional installed-driver integration:
 This uses disposable databases and a unique `AltiumTest-...` User DSN, including create/repeat/move/check, corrupt-schema rollback, restoration of attribute absence, rejected writes even without the file guard, and no-create behavior. It checks unchanged database bytes and cleans only its own DSN. Missing driver means an explicit skip. Neither the production DSN nor the tracked snapshot is changed. Running executable smoke tests independently uses `--setup-executable <absolute-exe-path>`.
 
 Altium **Connect**, IPN lookup, mappings, symbol placement and footprint transfer remain manual checks; ODBC tests cannot establish them.
+
+For clean-machine acceptance, use a disposable offline Windows x64 VM with the driver absent and a copy of the library. Launch from Explorer under a standard user, approve UAC with administrator credentials, then verify the original user's DSN and Altium connection. Repeat setup to check that it skips installation and preserves the DSN. Repeat with UAC cancelled to check the failure path. Do not use the workstation's production DSN for this test.

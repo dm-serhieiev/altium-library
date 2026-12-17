@@ -27,23 +27,26 @@
 
 ## Підключення Altium через ODBC
 
-Потрібні Windows x64 і вже встановлений **64-бітний SQLite3 ODBC Driver** (`sqlite3odbc.dll`). За відсутності встановіть відповідний пакет `sqliteodbc_w64.exe` окремо з [сайту SQLite ODBC](https://www.ch-werner.de/sqliteodbc/). Setup показує SQLite-драйвери, але не завантажує і не встановлює їх.
+Потрібна Windows x64. Якщо сумісного **64-бітного SQLite3 ODBC Driver** ще немає, програма перевірить і запустить вбудований інсталятор. Схваліть запит Windows UAC. Якщо Windows просить облікові дані адміністратора, потрібен доступ до такого облікового запису. Після встановлення програма продовжить роботу від імені користувача, який її запустив. Сумісний драйвер і правильні параметри DSN пропускаються під час повторного запуску. Setup працює без інтернету й Python.
 
 Закрийте споживачів бази й двічі клацніть `tools/setup-odbc.exe`, або виконайте:
 
 ```powershell
 .\tools\setup-odbc.exe
 .\tools\setup-odbc.exe --check-only
+.\tools\setup-odbc.exe --verbose --no-color
 .\tools\setup-odbc.exe --help
 ```
 
-Setup створює User DSN **AltiumComponents** для поточного користувача, перевіряє наявну базу та підключення. `--check-only` нічого не змінює; відсутній DSN або неправильний шлях означає помилку. Необов'язковий `--driver-name 'точна назва'` вибирає лише сумісний установлений alias драйвера. Шляхи з пробілами/Unicode підтримуються, із `;` — ні.
+Setup створює User DSN **AltiumComponents** для поточного користувача й перевіряє підключення до наявної бази у режимі читання. `--check-only` перевіряє наявні драйвер і DSN без установлення чи запису налаштувань. `--driver-name 'точна назва'` вибирає сумісний установлений драйвер. `--verbose` додає технічні відомості, `--no-color` вимикає колір, а `--help` показує всі параметри. При перенаправленні виводу колір вимикається автоматично. Шляхи можуть містити пробіли й Unicode. Крапка з комою в шляху спричиняє помилку.
+
+У консолі `[INFO]` описує поточну дію, `[OK]` підтверджує успіх, `[SKIP]` позначає пропущений крок, `[WARNING]` повідомляє про ситуацію, після якої робота триває, а `[ERROR]` пояснює збій. Після запуску з Провідника натисніть Enter, щоб закрити вікно.
 
 Після переміщення репозиторію запустіть setup знову: для сумісного DSN зміниться лише Database. Правильний еквівалентний шлях не переписується. Один DSN відповідає одному активному клону. Програма не потребує доступу до InvenTree, не створює/ремонтує SQLite та не редагує бібліотеки Altium.
 
 В **ODBC Data Sources (64-bit) → User DSN** перевірте AltiumComponents, SQLite3 ODBC Driver і абсолютний шлях. Відображення User DSN також у 32-бітному адміністраторі саме по собі не підтверджує бітність драйвера.
 
-Після повідомлення `Altium database connection is ready.` відкрийте [Components.DbLib](../database/Components.DbLib) та виконайте **Connect**. Connection string уже використовує DSN=AltiumComponents. Вручну перевірте таблиці, IPN як ключ, [mappings](inventree-sync/README.md#altium-integration), символ і передачу footprint на PCB. Звичайний параметр `InvenTree PK` мапується без дужок, Comment символу — `=Value`. Зміни категорій можуть потребувати нових mappings.
+Після повідомлення `Setup completed successfully.` відкрийте [Components.DbLib](../database/Components.DbLib) та виконайте **Connect**. Connection string уже використовує DSN=AltiumComponents. Вручну перевірте таблиці, IPN як ключ, [mappings](inventree-sync/README.md#altium-integration), символ і передачу footprint на PCB. Звичайний параметр `InvenTree PK` мапується без дужок, Comment символу — `=Value`. Зміни категорій можуть потребувати нових mappings.
 
 ## Робота без сервера
 
@@ -58,7 +61,9 @@ Setup створює User DSN **AltiumComponents** для поточного к�
 | Configuration file not found | Створіть конфігурацію саме поруч із inventree-sync.exe за прикладом |
 | HTTP 401/403 або мережа | Перевірте доступність сервера, адресу, облікові дані та права; для прихованого вводу потрібна інтерактивна консоль |
 | Missing library file | Перевірте `[libraries]` відносно TOML і явні посилання Altium Symbol/Footprint в InvenTree |
-| Немає x64 драйвера | Установіть його окремо; 32-бітний не підходить |
+| Driver installation was cancelled / elevation denied | Повторіть звичайний запуск і схваліть UAC або зверніться до адміністратора |
+| Bundled installer is missing / SHA-256 mismatch | Відновіть перевірену копію `setup-odbc.exe` із репозиторію |
+| Installer exited with code / driver could not be verified | Перевірте код помилки та реєстрацію драйвера в ODBC Data Sources (64-bit). За потреби запустіть із `--verbose` |
 | Конфлікт User/System DSN, драйвера або Rollback incomplete | Перевірте DSN вручну; не редагуйте його паралельно із setup. Автоматичного Force немає |
 | Відсутня/пошкоджена база | Відновіть перевірений знімок або виконайте успішний sync; setup її не ремонтує |
 | Блокування, -wal/-shm/-journal | Закрийте споживачів нормально та дайте їм завершити транзакції/відновлення. Не видаляйте журнали для обходу перевірок |

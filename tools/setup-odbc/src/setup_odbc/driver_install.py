@@ -70,8 +70,9 @@ class ShellExecuteInfo(c.Structure):
 
 def _launch_error(code: int) -> SetupError:
     if code == 1223:
-        return SetupError("Driver installation was cancelled (Windows error 1223). Administrator approval was "
-                          "not granted. Retry and approve the UAC prompt or ask an administrator for help.")
+        return SetupError("Driver installation was cancelled (Windows error 1223).\n"
+                          "Administrator approval was not granted.\n"
+                          "Retry and approve the UAC prompt or ask an administrator for help.")
     if code in {5, 740, 1314, 1326}:
         return SetupError(f"Windows denied driver installer elevation (error {code}). "
                           "Ask an administrator with valid credentials or check local elevation policy.")

@@ -138,8 +138,8 @@ def _with_database(previous: Dsn, value: str) -> Dsn:
 
 
 def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False,
-              before_verify: Callable[[], None] | None = None) -> DsnStatus:
-    """Caller owns the guarded snapshot. Read-back precedes connection testing."""
+              before_verify: Callable[[DsnStatus], None] | None = None) -> DsnStatus:
+    """Report confirmed DSN settings just before testing, with rollback still active."""
     connection_string(name, path)  # validate internal name even when mocked
     with setup_lock(name):
         previous = read_dsn(name, driver)
@@ -148,13 +148,14 @@ def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False
             raise SetupError(f"DSN '{name}' is missing or points to another database. Run without --check-only. No changes made.")
         if same:
             if before_verify is not None:
-                before_verify()
+                before_verify(DsnStatus.UNCHANGED)
             verify_connection(name, path)
             if read_dsn(name, driver) != previous:
                 raise SetupError("DSN changed concurrently during verification. No changes made by setup.")
             return DsnStatus.UNCHANGED
 
         installer = Installer()
+        status = DsnStatus.CREATED if previous is None else DsnStatus.UPDATED
         expected = None
         attempted = False
         # An ASCII-only create has a precisely known intermediate state. If a
@@ -174,7 +175,7 @@ def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False
             if read_dsn(name, driver) != expected:
                 raise SetupError("ODBC configuration read-back failed: expected settings were not retained.")
             if before_verify is not None:
-                before_verify()
+                before_verify(status)
             verify_connection(name, path)
             if read_dsn(name, driver) != expected:
                 raise SetupError("DSN changed concurrently during verification.")
@@ -198,4 +199,4 @@ def configure(name: str, driver: Driver, path: Path, *, check_only: bool = False
                 except Exception:
                     failure += f" Rollback incomplete; inspect '{name}' in ODBC Data Sources. Concurrent settings were not overwritten."
             raise SetupError(failure) from exc
-        return DsnStatus.CREATED if previous is None else DsnStatus.UPDATED
+        return status

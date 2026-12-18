@@ -97,6 +97,26 @@ def test_move_updates_only_database(backend, driver, snapshot_path):
     assert backend.calls == [("database", str(snapshot_path)), "connect"]
 
 
+@pytest.mark.parametrize("readback_fails", [False, True])
+def test_configuration_callback_follows_readback_and_precedes_connection(backend, driver, snapshot_path, readback_fails):
+    backend.record = existing(driver)
+    previous = deepcopy(backend.record)
+    on_confirmed = Mock(side_effect=lambda status: backend.calls.append(status))
+    if readback_fails:
+        def fail_once():
+            if backend.reads == 3:
+                raise SetupError("readback failure")
+        backend.read_hook = fail_once
+        with pytest.raises(SetupError, match="Previous DSN database setting restored"):
+            dsn.configure(dsn.DSN_NAME, driver, snapshot_path, before_verify=on_confirmed)
+        on_confirmed.assert_not_called()
+        assert "connect" not in backend.calls and backend.record == previous
+    else:
+        backend.verify_hook = lambda: on_confirmed.assert_called_once_with(dsn.DsnStatus.UPDATED)
+        assert dsn.configure(dsn.DSN_NAME, driver, snapshot_path, before_verify=on_confirmed) == dsn.DsnStatus.UPDATED
+        assert backend.calls == [("database", str(snapshot_path)), dsn.DsnStatus.UPDATED, "connect"]
+
+
 @pytest.mark.parametrize("has_previous", [True, False])
 def test_check_only_never_changes_missing_or_moved_dsn(backend, driver, snapshot_path, has_previous):
     backend.record = existing(driver) if has_previous else None

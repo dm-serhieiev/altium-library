@@ -18,6 +18,39 @@ From the repository root:
 
 The DSN is fixed as `AltiumComponents`. `--driver-name` selects an exact compatible installed name and suppresses automatic installation. `--check-only` verifies the existing driver, database and DSN without installing or configuring anything. `--verbose` adds registered SQLite drivers and safe technical diagnostics. `--no-color` and the `NO_COLOR` environment variable disable status colors. Redirected streams and unsupported consoles use plain text. Exit codes are `0` verified, `1` setup/runtime failure and `2` argument error.
 
+## Console stages
+
+Setup reports five numbered stages in order. Stage 3 contains driver detection and any required installation. Stage 4 reports the DSN result once its settings have been read back. Stage 5 tests the connection and reports any connection failure along with the result of a rollback if one was attempted. The final success message requires a verified connection. A failed stage shows the error in its own block and marks dependent stages as skipped.
+
+```text
+Altium Library - ODBC Setup
+------------------------------------------------------------
+
+[1/5] Checking system compatibility
+    [OK]       Windows x64 detected.
+
+[2/5] Locating and validating database
+    [OK]       SQLite snapshot validated.
+               Path: C:\Projects\altium-library\database\components.sqlite
+
+[3/5] Checking SQLite ODBC driver
+    [SKIP]     Compatible 64-bit driver already installed.
+               Driver: SQLite3 ODBC Driver
+
+[4/5] Configuring User DSN
+    [SKIP]     DSN is already configured correctly.
+               Name: AltiumComponents
+               Type: User DSN (64-bit)
+
+[5/5] Testing ODBC connection
+    [OK]       Read-only database connection verified.
+
+------------------------------------------------------------
+[OK] Setup completed successfully.
+```
+
+Headings are cyan in compatible consoles. The status column keeps the same width in color and plain text. Details and continuation lines align with the operation text. Errors and the failure summary use standard error. Capture both output streams together to retain the complete report in a single log. Explorer-owned consoles add a blank line before the Enter prompt.
+
 ## Layout
 
 ```text

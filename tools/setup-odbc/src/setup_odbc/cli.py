@@ -10,11 +10,10 @@ from .drivers import (
 )
 from .dsn import DSN_NAME, DsnStatus, configure, setup_lock
 from .errors import SetupError
-from .reporting import Reporter
+from .reporting import Reporter, Stage
 
 
 def _ensure_driver(alias: str | None, check_only: bool, report: Reporter) -> Driver:
-    report.status("INFO", "Checking SQLite3 ODBC Driver...")
     drivers = installed_drivers()
     if report.verbose:
         names = [f"{driver.name} ({driver.bits}-bit)" for driver in drivers]
@@ -28,7 +27,7 @@ def _ensure_driver(alias: str | None, check_only: bool, report: Reporter) -> Dri
             raise SetupError(f"{exc} Run setup without --check-only to install it.") from exc
     else:
         verify_driver_file(selected)
-        report.status("SKIP", "Compatible 64-bit driver is already installed.", selected.name)
+        report.status("SKIP", "Compatible 64-bit driver already installed.", f"Driver: {selected.name}")
         return selected
 
     # Recheck after taking a separate lock for driver installation. The DSN
@@ -40,14 +39,14 @@ def _ensure_driver(alias: str | None, check_only: bool, report: Reporter) -> Dri
             pass
         else:
             verify_driver_file(selected)
-            report.status("SKIP", "Compatible 64-bit driver is already installed.", selected.name)
+            report.status("SKIP", "Compatible 64-bit driver already installed.", f"Driver: {selected.name}")
             return selected
 
         report.status("WARNING", "Required 64-bit driver is not installed.")
         report.status("INFO", "Verifying bundled installer...")
         with verified_installer() as installer:
             report.status("OK", "Installer integrity verified.")
-            report.status("INFO", "Installing SQLite3 ODBC Driver...", "Administrator approval is required.")
+            report.status("INFO", "Installing SQLite ODBC driver...", "Administrator approval is required.")
             run_elevated_installer(installer)
         report.status("INFO", "Verifying the installed 64-bit driver...")
         try:
@@ -56,7 +55,7 @@ def _ensure_driver(alias: str | None, check_only: bool, report: Reporter) -> Dri
         except SetupError as exc:
             raise SetupError(f"Installer finished, but the required driver could not be verified. {exc} "
                              "Check ODBC Data Sources (64-bit).") from exc
-        report.status("OK", "Driver installed and verified.", selected.name)
+        report.status("OK", "Driver installed and verified.", f"Driver: {selected.name}")
         return selected
 
 
@@ -69,25 +68,32 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     report = Reporter(no_color=args.no_color, verbose=args.verbose)
     report.header()
-    dsn_started = False
+    dsn_may_have_changed = False
+
+    def before_verify(status: DsnStatus) -> None:
+        nonlocal dsn_may_have_changed
+        details = (f"Name: {DSN_NAME}", "Type: User DSN (64-bit)")
+        if status == DsnStatus.UNCHANGED:
+            dsn_may_have_changed = False
+            report.status("SKIP", "DSN is already configured correctly.", *details)
+        else:
+            action = "created" if status == DsnStatus.CREATED else "updated"
+            report.status("OK", f"DSN {action}. Settings confirmed by read-back.", *details)
+        report.stage(Stage.CONNECTION)
+
     try:
-        report.status("INFO", "Checking system compatibility...")
+        report.stage(Stage.SYSTEM)
         require_windows_x64()
         report.status("OK", "Windows x64 detected.")
-        report.status("INFO", "Locating and validating component database...")
+        report.stage(Stage.DATABASE)
         path = database_path()
         with snapshot(path):
-            report.status("OK", "SQLite snapshot validated.", str(path))
+            report.status("OK", "SQLite snapshot validated.", f"Path: {path}")
+            report.stage(Stage.DRIVER)
             selected = _ensure_driver(args.driver_name, args.check_only, report)
-            report.status("INFO", "Checking User DSN..." if args.check_only else "Configuring User DSN...",
-                          f"{DSN_NAME} (User, 64-bit)")
-            dsn_started = not args.check_only
-            status = configure(DSN_NAME, selected, path, check_only=args.check_only,
-                               before_verify=lambda: report.status("INFO", "Testing read-only ODBC connection..."))
-        if status == DsnStatus.UNCHANGED:
-            report.status("SKIP", f"{DSN_NAME} is already configured correctly.")
-        else:
-            report.status("OK", f"{DSN_NAME} {'created' if status == DsnStatus.CREATED else 'updated'}.")
+            report.stage(Stage.DSN)
+            dsn_may_have_changed = not args.check_only
+            configure(DSN_NAME, selected, path, check_only=args.check_only, before_verify=before_verify)
         report.status("OK", "Read-only database connection verified.")
         report.finish("Setup completed successfully.", success=True)
         return 0
@@ -107,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         # Never print raw unexpected exceptions, registry values or driver text.
         report.status("ERROR", "Unexpected ODBC setup failure. Retry with --verbose for diagnostics.")
         report.diagnostic(exc)
-    suffix = " Inspect the User DSN before retrying." if dsn_started else " User DSN was not modified."
-    report.finish("Setup failed." + suffix, success=False)
+    report.skip_remaining()
+    detail = "Inspect the User DSN before retrying." if dsn_may_have_changed else "Setup did not modify the User DSN."
+    report.finish("Setup failed.", detail, success=False)
     return 1

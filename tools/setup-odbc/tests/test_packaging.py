@@ -74,9 +74,18 @@ def test_candidate_rejects_journal_without_driver_or_dsn(packaged_repo, snapshot
     sidecar = target.with_name(target.name + "-wal")
     sidecar.write_bytes(b"")
     before = target.read_bytes()
-    result = subprocess.run([str(exe), "--check-only"], cwd=tmp_path, env=environment(),
-                            input="", capture_output=True, encoding="utf-8", timeout=30)
-    assert result.returncode == 1 and "sidecar present" in result.stderr
+    result = subprocess.run([str(exe), "--check-only", "--no-color"], cwd=tmp_path, env=environment(),
+                            input="", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=30)
+    assert result.returncode == 1 and "sidecar present" in result.stdout
+    assert "\x1b[" not in result.stdout and "Press Enter" not in result.stdout
+    header, system, database, driver, dsn, connection, summary = result.stdout.rstrip().split("\n\n")
+    assert header == "Altium Library - ODBC Setup\n" + "-" * 60
+    assert system == "[1/5] Checking system compatibility\n    [OK]       Windows x64 detected."
+    assert database.startswith("[2/5] Locating and validating database\n    [ERROR]    SQLite journal sidecar present:")
+    assert driver == "[3/5] Checking SQLite ODBC driver\n    [SKIP]     Previous stage failed."
+    assert dsn == "[4/5] Configuring User DSN\n    [SKIP]     Previous stage failed."
+    assert connection == "[5/5] Testing ODBC connection\n    [SKIP]     Previous stage failed."
+    assert summary == "-" * 60 + "\n[ERROR] Setup failed.\n        Setup did not modify the User DSN."
     assert target.read_bytes() == before and sidecar.read_bytes() == b""
 
 

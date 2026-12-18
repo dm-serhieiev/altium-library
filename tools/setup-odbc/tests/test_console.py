@@ -1,4 +1,4 @@
-﻿from unittest.mock import Mock
+from unittest.mock import Mock
 from types import SimpleNamespace
 
 import pytest
@@ -65,7 +65,7 @@ def test_exit_status_preserved(monkeypatch, code, pause):
     assert console.run_cli([]) == code
     assert prompt.call_count == int(pause)
     if pause:
-        prompt.assert_called_once_with("Press Enter to close this window...")
+        prompt.assert_called_once_with("\nPress Enter to close this window...")
 
 
 @pytest.mark.parametrize("arguments,code", [(["--help"], 0), (["invalid"], 2), (["--config", "x"], 2)])

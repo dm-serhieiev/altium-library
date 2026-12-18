@@ -68,7 +68,9 @@ htmlcov/
 !.env.example
 
 config.toml
+!/tools/config.toml
 config.local.toml
+/tools/logs/
 
 # Generated SQLite output; one intentional offline snapshot is versioned.
 *.[sS][qQ][lL][iI][tT][eE]

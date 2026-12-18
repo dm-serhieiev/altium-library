@@ -46,8 +46,6 @@ def test_only_config_beside_executable_is_used(packaged_repo, tmp_path):
     root, tool = packaged_repo
     legacy = tool / "inventree-sync"
     legacy.mkdir()
-    for directory in (tmp_path, root, tool):
-        (directory / "config.example.toml").write_text("invalid TOML", encoding="utf-8")
     for directory in (tmp_path, root, legacy):
         (directory / "config.toml").write_text("invalid fallback", encoding="utf-8")
     before = {p: p.read_bytes() for p in tmp_path.rglob("*.toml")}
@@ -65,7 +63,7 @@ def test_only_config_beside_executable_is_used(packaged_repo, tmp_path):
     result = subprocess.run(command, cwd=tmp_path, env=runtime_environment(), input="\n",
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 2 and "Username must be nonempty" in result.stderr
-    assert "Server: http://127.0.0.1:9" in result.stdout
+    assert "Server:    http://127.0.0.1:9" in result.stdout
     assert "Press Enter" not in result.stdout and source.read_bytes() == before_config
 
 
@@ -106,11 +104,15 @@ def test_frozen_secure_console_authentication_and_read_only_api(packaged_repo, t
     assert report["authenticated_requests"] == 2
     assert report["password_leaked"] is False
     assert report["credentials_persisted"] is False
-    assert "Parts retrieved: 1" in report["stdout"]
+    assert "Components: 1" in report["stdout"]
 
 
-@pytest.mark.parametrize("mode", ["owned", "terminal", "ci"])
-@pytest.mark.parametrize("outcome,code", [("success", 0), ("error", 3)])
+@pytest.mark.parametrize("mode,outcome,code", [
+    *((mode, outcome, code) for mode in ("owned", "terminal", "ci")
+      for outcome, code in (("success", 0), ("error", 3))),
+    ("prompt", "success", 0),
+    ("owned", "warnings", 0),
+])
 def test_real_console_pause_and_exit_codes(packaged_repo, tmp_path, mode, outcome, code):
     _, tool = packaged_repo
     driver = Path(__file__).with_name("windows_pause_smoke.py")
@@ -120,8 +122,47 @@ def test_real_console_pause_and_exit_codes(packaged_repo, tmp_path, mode, outcom
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert report["returncode"] == code, report
-    assert report["paused"] == (mode == "owned"), report
-    assert report["published"] == (outcome == "success"), report
+    if mode == "prompt":
+        assert report["entered"], report
+    else:
+        assert report["paused"] == (mode == "owned"), report
+    assert report["published"] == (code == 0), report
+    assert report["warnings"] == (outcome == "warnings"), report
     assert report["success"] == (outcome == "success"), report
     assert report["api_error"] == (outcome == "error"), report
     assert not report["secret_leaked"]
+    if outcome == "warnings":
+        from contextlib import closing
+        import sqlite3
+
+        assert report["yellow"], report
+        with closing(sqlite3.connect((tool / "components.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT IPN FROM Resistors").fetchall() == [("SYNTHETIC-20",)]
+    if mode == "owned" and outcome == "success":
+        assert report["colored"] and report["progress"], report
+    log, = (tool / "logs").glob("*.log")
+    contents = log.read_text(encoding="utf-8")
+    assert f"Exit code: {code}." in contents and "\x1b" not in contents and "###" not in contents
+
+
+def test_frozen_native_tls_rejects_untrusted_loopback(packaged_repo, tmp_path):
+    from uuid import uuid4
+    from test_tls import tls_server
+
+    _, tool = packaged_repo
+    token = uuid4().hex
+    env = {**runtime_environment(), "INVENTREE_API_TOKEN": token}
+    with tls_server() as (url, _, calls):
+        (tool / "config.toml").write_text(
+            f'[inventree]\nbase_url="{url}"\nauth="token"\n[scope]\nroot_category_path=["Components"]\n',
+            encoding="utf-8")
+        result = subprocess.run([str(tool / "inventree-sync.exe"), "inspect", "--verbose"],
+                                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45)
+        assert result.returncode == 3, result.stderr
+        assert calls == []
+    log, = (tool / "logs").glob("*.log")
+    contents = log.read_text(encoding="utf-8")
+    assert "TLS certificate verification failed" in result.stderr and "TLS certificate verification failed" in contents
+    assert "Previous stage failed" in result.stdout and "Authentication successful" not in result.stdout
+    assert token not in result.stdout + result.stderr + contents
+    assert "\x1b" not in result.stdout + result.stderr + contents

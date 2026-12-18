@@ -12,7 +12,7 @@ from inventree_sync.categories import CategoryError
 from inventree_sync.cli import main
 from inventree_sync.retrieval import DatasetError, retrieve_dataset
 
-EXAMPLE = Path(__file__).parents[2] / "config.example.toml"
+CONFIG = Path(__file__).parents[2] / "config.toml"
 CATEGORIES = [
     {"pk": 1, "name": "Electronic Components", "parent": None},
     {"pk": 2, "name": "Resistors", "parent": 1},
@@ -29,7 +29,7 @@ def response(payload, status=200):
 
 @pytest.fixture
 def scoped_transport(monkeypatch, runtime_token, runtime_auth, tmp_path):
-    (tmp_path / "config.toml").write_bytes(EXAMPLE.read_bytes())
+    (tmp_path / "config.toml").write_bytes(CONFIG.read_bytes())
     monkeypatch.setattr("inventree_sync.cli.configuration_directory", lambda: tmp_path)
     monkeypatch.setattr("builtins.input", lambda prompt: runtime_auth.username)
     monkeypatch.setattr("inventree_sync.cli.getpass.getpass", lambda prompt: runtime_auth.password)
@@ -54,7 +54,7 @@ def test_paginated_dataset_uses_only_two_resources(scoped_transport, fixture_rec
         response({"count": 2, "results": [first], "next": "?category=1&cascade=true&parameters=true&offset=1"}),
         response({"count": 2, "results": [second], "next": None}),
     ]
-    dataset = retrieve_dataset(EXAMPLE, auth=runtime_auth)
+    dataset = retrieve_dataset(CONFIG, auth=runtime_auth)
     assert dataset.root_category_pk == 1
     assert dataset.scope_category_pks == {1, 2, 3}
     assert set(dataset.tree.categories) == {1, 2, 3, 9}
@@ -82,7 +82,7 @@ def test_zero_parameters_and_different_parameter_sets(scoped_transport, fixture_
     extra.update(pk=42, template=31, data="10 kΩ", template_detail={"pk": 31, "name": "Resistance", "units": "Ω"})
     first["parameters"].append(extra)
     scoped_transport.get.side_effect = [response(CATEGORIES), response([first, second])]
-    dataset = retrieve_dataset(EXAMPLE, auth=runtime_auth)
+    dataset = retrieve_dataset(CONFIG, auth=runtime_auth)
     assert set(dataset.parameters[20]) == {30, 31}
     assert not dataset.parameters[21]
     assert set(dataset.templates) == {30, 31}
@@ -91,7 +91,7 @@ def test_zero_parameters_and_different_parameter_sets(scoped_transport, fixture_
 def test_nested_scope_resolves_its_actual_pk(scoped_transport, fixture_record, tmp_path, runtime_auth):
     config = tmp_path / "config.toml"
     config.write_text(
-        EXAMPLE.read_text(encoding="utf-8").replace(
+        CONFIG.read_text(encoding="utf-8").replace(
             'root_category_path = ["Electronic Components"]',
             'root_category_path = ["Electronic Components", "Passives"]',
         ),
@@ -118,7 +118,7 @@ def test_dataset_with_no_parameters_is_valid(scoped_transport, fixture_record, r
     record = fixture_record("part_with_parameters")
     record["parameters"] = []
     scoped_transport.get.side_effect = [response(CATEGORIES), response([record])]
-    dataset = retrieve_dataset(EXAMPLE, auth=runtime_auth)
+    dataset = retrieve_dataset(CONFIG, auth=runtime_auth)
     assert set(dataset.parts) == {20}
     assert dataset.parameters == {20: {}}
     assert dataset.templates == {}
@@ -131,7 +131,7 @@ def test_conflicting_shared_template(scoped_transport, fixture_record, field, va
     second["parameters"][0]["template_detail"][field] = value
     scoped_transport.get.side_effect = [response(CATEGORIES), response([first, second])]
     with pytest.raises(DatasetError, match="conflicting metadata") as error:
-        retrieve_dataset(EXAMPLE, auth=runtime_auth)
+        retrieve_dataset(CONFIG, auth=runtime_auth)
     assert all(text in str(error.value) for text in ("Part pk=20", "Part pk=21", "template pk=30"))
     scoped_transport.close.assert_called_once()
 
@@ -141,7 +141,7 @@ def test_duplicate_parameter_pk_across_parts(scoped_transport, fixture_record, r
     second["parameters"][0]["pk"] = 40
     scoped_transport.get.side_effect = [response(CATEGORIES), response([first, second])]
     with pytest.raises(DatasetError, match="duplicate parameter pk=40"):
-        retrieve_dataset(EXAMPLE, auth=runtime_auth)
+        retrieve_dataset(CONFIG, auth=runtime_auth)
 
 
 @pytest.mark.parametrize("category,match", [(1, "non-leaf"), (9, "outside selected scope"), (None, "missing/unknown"), (999, "missing/unknown")])
@@ -150,7 +150,7 @@ def test_server_part_placement_is_checked(scoped_transport, fixture_record, cate
     record["category"] = category
     scoped_transport.get.side_effect = [response(CATEGORIES), response([record])]
     with pytest.raises(CategoryError, match=match):
-        retrieve_dataset(EXAMPLE, auth=runtime_auth)
+        retrieve_dataset(CONFIG, auth=runtime_auth)
     scoped_transport.close.assert_called_once()
 
 
@@ -159,20 +159,20 @@ def test_duplicate_ipns_are_rejected(scoped_transport, fixture_record, runtime_a
     second["IPN"] = first["IPN"].lower()
     scoped_transport.get.side_effect = [response(CATEGORIES), response([first, second])]
     with pytest.raises(CategoryError, match="duplicate IPN"):
-        retrieve_dataset(EXAMPLE, auth=runtime_auth)
+        retrieve_dataset(CONFIG, auth=runtime_auth)
 
 
 def test_no_exported_parts(scoped_transport, runtime_auth):
     scoped_transport.get.side_effect = [response(CATEGORIES), response([])]
     with pytest.raises(CategoryError, match="no exported Parts"):
-        retrieve_dataset(EXAMPLE, auth=runtime_auth)
+        retrieve_dataset(CONFIG, auth=runtime_auth)
 
 
 @pytest.mark.parametrize("categories", [[], [CATEGORIES[0], {**CATEGORIES[0], "pk": 11}]])
 def test_unresolved_root_does_not_request_parts(scoped_transport, categories, runtime_auth):
     scoped_transport.get.return_value = response(categories)
     with pytest.raises(CategoryError, match="expected exactly one"):
-        retrieve_dataset(EXAMPLE, auth=runtime_auth)
+        retrieve_dataset(CONFIG, auth=runtime_auth)
     assert scoped_transport.get.call_count == 1
 
 
@@ -187,7 +187,7 @@ def test_missing_nested_data_never_falls_back(scoped_transport, fixture_record, 
         del record["parameters"][0]["template_detail"][defect]
     scoped_transport.get.side_effect = [response(CATEGORIES), response([record])]
     with pytest.raises(AdapterError):
-        retrieve_dataset(EXAMPLE, auth=runtime_auth)
+        retrieve_dataset(CONFIG, auth=runtime_auth)
     assert scoped_transport.get.call_count == 2
     scoped_transport.close.assert_called_once()
 
@@ -198,7 +198,7 @@ def test_inspect_runs_actual_workflow(scoped_transport, fixture_record, runtime_
     assert main(["inspect"]) == 0
     output = capsys.readouterr()
     assert output.err == ""
-    for expected in ("Electronic Components", "PK 1", "Categories in subtree: 3", "Parts retrieved: 2", "Exported leaf categories: 1", "Part parameters: 2", "Distinct ParameterTemplates: 1", "Nested parameter retrieval: used"):
+    for expected in ("Electronic Components", "PK 1", "Categories in scope: 3", "Components: 2", "Populated leaf categories: 1", "Part parameters: 2", "Distinct ParameterTemplates: 1", "Nested parameter retrieval: used"):
         assert expected in output.out
     assert runtime_token not in output.out
     assert "Authorization" not in output.out
@@ -211,7 +211,7 @@ def test_inspect_authentication_failure(scoped_transport, status, capsys, runtim
     scoped_transport.get.return_value = response(None, status)
     assert main(["inspect"]) == 3
     output = capsys.readouterr()
-    assert "successful" not in output.out.lower() and str(status) in output.err
+    assert "Inspection completed successfully" not in output.out and str(status) in output.err
     assert scoped_transport.get.call_count == 1
     scoped_transport.close.assert_called_once()
 
@@ -223,7 +223,7 @@ def test_inspect_pagination_failure(scoped_transport, fixture_record, capsys, ru
     ]
     assert main(["inspect"]) == 3
     output = capsys.readouterr()
-    assert "successful" not in output.out.lower() and "pagination URL" in output.err
+    assert "Inspection completed successfully" not in output.out and "pagination URL" in output.err
     assert scoped_transport.get.call_count == 2
 
 
@@ -237,7 +237,7 @@ def test_inspect_malformed_response_is_error(scoped_transport, fixture_record, c
     scoped_transport.get.side_effect = [response(CATEGORIES), response([fixture_record("part")])]
     assert main(["inspect"]) == 3
     output = capsys.readouterr()
-    assert "successful" not in output.out.lower() and "parameters" in output.err
+    assert "Inspection completed successfully" not in output.out and "parameters" in output.err
 
 
 def test_inspect_does_not_expose_unexpected_error(scoped_transport, runtime_token, capsys, runtime_auth):
@@ -245,4 +245,4 @@ def test_inspect_does_not_expose_unexpected_error(scoped_transport, runtime_toke
     assert main(["inspect"]) == 1
     output = capsys.readouterr()
     assert runtime_token not in output.err
-    assert "successful" not in output.out.lower()
+    assert "Inspection completed successfully" not in output.out

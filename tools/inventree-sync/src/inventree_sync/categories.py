@@ -6,7 +6,8 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 
-from .models import Category, Part
+from .models import Category, Part, ValidationIssue
+from .validate import ComponentErrors
 
 
 class CategoryError(ValueError):
@@ -113,12 +114,59 @@ def validate_export_names(tree: CategoryTree, category_pks: Iterable[int]) -> No
         seen[key] = pk
 
 
-def validate_part_placement(part: Part, tree: CategoryTree, scope: frozenset[int]) -> None:
+class SourceIssues(ComponentErrors, CategoryError):
+    """Preserve the CategoryError contract of strict source retrieval."""
+
+
+def ipn_issues(tree: CategoryTree, parts: Iterable[Part]) -> list[ValidationIssue]:
+    issues = []
+    ipns: dict[str, list[Part]] = {}
+    for part in parts:
+        if not part.ipn or not part.ipn.strip():
+            issues.append(ValidationIssue(part, tree.full_path(part.category_pk), "Missing IPNs",
+                                          "IPN is required; Part.name is not a fallback"))
+        else:
+            ipns.setdefault(part.ipn.casefold(), []).append(part)
+    for peers in ipns.values():
+        if len(peers) > 1:
+            for part in peers:
+                other = peers[1] if part is peers[0] else peers[0]
+                issues.append(ValidationIssue(part, tree.full_path(part.category_pk), "Duplicate IPNs",
+                                              f"duplicate IPN with Part pk={other.pk}"))
+    return issues
+
+
+def table_name_issues(tree: CategoryTree, groups: Mapping[int, tuple[Part, ...]]) -> list[ValidationIssue]:
+    issues = []
+    names: dict[str, list[int]] = {}
+    for pk, parts in groups.items():
+        if not parts:
+            continue
+        path = tree.full_path(pk)
+        category = tree.categories[pk]
+        try:
+            validate_table_name(category.name)
+        except CategoryError as exc:
+            issues.extend(ValidationIssue(part, path, "Invalid table names", str(exc)) for part in parts)
+        else:
+            names.setdefault(category.name.casefold(), []).append(pk)
+    for duplicates in names.values():
+        if len(duplicates) > 1:
+            for pk in duplicates:
+                other = duplicates[1] if pk == duplicates[0] else duplicates[0]
+                reason = f"duplicate table name with {tree.describe(other)}"
+                issues.extend(ValidationIssue(part, tree.full_path(pk), "Duplicate table names", reason)
+                              for part in groups[pk])
+    return issues
+
+
+def validate_part_placement(part: Part, tree: CategoryTree, scope: frozenset[int], *,
+                            check_ipn: bool = True) -> None:
     context = f"Part pk={part.pk} IPN={part.ipn!r} category pk={part.category_pk}"
     if part.category_pk is None or part.category_pk not in tree.categories:
         raise CategoryError(f"{context}: missing/unknown category; full path unavailable")
     context += f" path={tree.full_path(part.category_pk)!r}"
-    if not part.ipn or not part.ipn.strip():
+    if check_ipn and (not part.ipn or not part.ipn.strip()):
         raise CategoryError(f"{context}: IPN is required; Part.name is not a fallback")
     if part.category_pk not in scope:
         raise CategoryError(f"{context}: outside selected scope")
@@ -127,7 +175,8 @@ def validate_part_placement(part: Part, tree: CategoryTree, scope: frozenset[int
 
 
 def group_parts(
-    selected_parts: Iterable[Part], tree: CategoryTree, root_pk: int
+    selected_parts: Iterable[Part], tree: CategoryTree, root_pk: int, *,
+    defer_identifiers: bool = False,
 ) -> dict[int, tuple[Part, ...]]:
     """Validate already selected Parts; never silently discard out-of-scope input.
 
@@ -137,19 +186,19 @@ def group_parts(
     scope = tree.subtree(root_pk)
     groups: dict[int, list[Part]] = {}
     pks: set[int] = set()
-    ipns: dict[str, int] = {}
     for part in selected_parts:
-        validate_part_placement(part, tree, scope)
-        assert part.ipn is not None and part.category_pk is not None
+        validate_part_placement(part, tree, scope, check_ipn=False)
+        assert part.category_pk is not None
         if part.pk in pks:
             raise CategoryError(f"Duplicate Part pk={part.pk} IPN={part.ipn!r}")
         pks.add(part.pk)
-        key = part.ipn.casefold()
-        if key in ipns:
-            raise CategoryError(f"Part pk={part.pk} IPN={part.ipn!r}: duplicate IPN with Part pk={ipns[key]}")
-        ipns[key] = part.pk
         groups.setdefault(part.category_pk, []).append(part)
     if not groups:
         raise CategoryError("Selected scope contains no exported Parts in leaf categories")
-    validate_export_names(tree, groups)
-    return {pk: tuple(sorted(parts, key=lambda p: p.pk)) for pk, parts in sorted(groups.items())}
+    ordered = {pk: tuple(sorted(parts, key=lambda p: p.pk)) for pk, parts in sorted(groups.items())}
+    if not defer_identifiers:
+        issues = ipn_issues(tree, (part for parts in ordered.values() for part in parts))
+        issues.extend(table_name_issues(tree, ordered))
+        if issues:
+            raise SourceIssues(issues, len(pks))
+    return ordered

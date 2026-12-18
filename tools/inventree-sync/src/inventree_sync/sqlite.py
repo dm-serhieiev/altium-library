@@ -1,11 +1,12 @@
 """Build and verify complete SQLite snapshots, then publish by atomic replace."""
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
-from typing import Iterator
+from typing import Iterator, Protocol
 
 from .categories import CategoryError, validate_table_name
 from .models import PreparedTables, TECHNICAL_COLUMNS
@@ -13,8 +14,24 @@ from .schema import EXCLUDED_EXPORT_PARAMETERS
 from .validate import ExportValidationError, validate_column_name, validate_columns, validate_row
 
 
+class SnapshotEvents(Protocol):
+    def progress(self, done: int, total: int) -> None: ...
+    def generated(self, records: int) -> None: ...
+    def verified(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Publication:
+    replaced: bool
+    size: int
+
+
 class DatabaseError(RuntimeError):
-    """Database construction, verification, locking or publication failed."""
+    """Only a successful os.replace can supply publication metadata."""
+
+    def __init__(self, message: str, *, publication: Publication | None = None):
+        super().__init__(message)
+        self.publication = publication
 
 
 _ASCII_NOCASE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -71,8 +88,22 @@ def _validate_prepared(prepared: PreparedTables) -> None:
             part_pks[part_pk] = source
 
 
-def _populate(connection: sqlite3.Connection, prepared: PreparedTables) -> None:
+def _populate(
+    connection: sqlite3.Connection, prepared: PreparedTables, events: SnapshotEvents | None = None,
+) -> int:
     """DDL and parameterized inserts share a single explicit transaction."""
+    written = 0
+    total = sum(len(table.rows) for table in prepared.tables)
+
+    def records(table):
+        nonlocal written
+        for row in table.rows:
+            yield tuple(row[c.name] for c in table.columns)
+            # sqlite3 requests the next item only after executing the last insert.
+            written += 1
+            if events and (written % 256 == 0 or written == total):
+                events.progress(written, total)
+
     with connection:
         connection.execute("BEGIN")
         for table in prepared.tables:
@@ -91,20 +122,23 @@ def _populate(connection: sqlite3.Connection, prepared: PreparedTables) -> None:
                 connection.execute(f"CREATE TABLE {identifier} ({', '.join(declarations)})")
                 connection.executemany(
                     f"INSERT INTO {identifier} ({columns}) VALUES ({placeholders})",
-                    (tuple(row[c.name] for c in table.columns) for row in table.rows),
+                    records(table),
                 )
             except sqlite3.Error as exc:
                 raise sqlite3.DatabaseError(f"Table {table.name!r}: {exc}") from None
+    return written
 
 
-def _verify_connection(connection: sqlite3.Connection, prepared: PreparedTables) -> None:
+def _verify_connection(
+    connection: sqlite3.Connection, prepared: PreparedTables, events: SnapshotEvents | None = None,
+) -> None:
     if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise DatabaseError("SQLite integrity_check failed")
     objects = connection.execute("SELECT type, name, tbl_name FROM sqlite_schema WHERE type != 'index'").fetchall()
     expected_objects = {("table", table.name, table.name) for table in prepared.tables}
     if set(objects) != expected_objects:
         raise DatabaseError("SQLite verification: component table set differs, or unexpected schema objects exist")
-    for table in prepared.tables:
+    for index_number, table in enumerate(prepared.tables, 1):
         identifier = quote_identifier(table.name)
         info = connection.execute(f"PRAGMA table_xinfo({identifier})").fetchall()
         expected_info = [
@@ -131,9 +165,11 @@ def _verify_connection(connection: sqlite3.Connection, prepared: PreparedTables)
         for actual, original in zip(stored, expected):
             if actual != original:
                 raise DatabaseError(f"Table {table.name!r}, expected IPN={original[0]!r}: stored values differ from PreparedTables")
+        if events:
+            events.progress(index_number, len(prepared.tables))
 
 
-def validate_sqlite_tables(prepared: PreparedTables) -> None:
+def validate_sqlite_tables(prepared: PreparedTables, *, events: SnapshotEvents | None = None) -> None:
     """Exercise real SQLite schema, constraints and data in memory; no files."""
     _validate_prepared(prepared)
     try:
@@ -143,27 +179,31 @@ def validate_sqlite_tables(prepared: PreparedTables) -> None:
     try:
         with closing(connection):
             connection.execute("PRAGMA temp_store=MEMORY")
-            _populate(connection, prepared)
-            _verify_connection(connection, prepared)
+            written = _populate(connection, prepared, events)
+            if events:
+                events.generated(written)
+            _verify_connection(connection, prepared, events)
+        if events:
+            events.verified()
     except (sqlite3.Error, UnicodeError, OverflowError) as exc:
         raise ExportValidationError(f"SQLite schema/data compatibility error: {exc}") from None
 
 
-def _write_staging(prepared: PreparedTables, staging: Path) -> None:
+def _write_staging(prepared: PreparedTables, staging: Path, events: SnapshotEvents | None = None) -> int:
     with closing(sqlite3.connect(staging)) as connection:
         mode = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
         if mode != ("delete",):
             raise DatabaseError(f"Staging database {staging}: cannot enable DELETE journal mode")
         connection.execute("PRAGMA synchronous=FULL")
-        _populate(connection, prepared)
+        return _populate(connection, prepared, events)
 
 
-def _verify_database(prepared: PreparedTables, staging: Path) -> None:
+def _verify_database(prepared: PreparedTables, staging: Path, events: SnapshotEvents | None = None) -> None:
     # as_uri escapes spaces, # and ? in native paths before adding mode=ro.
     with closing(sqlite3.connect(staging.as_uri() + "?mode=ro", uri=True)) as connection:
         if connection.execute("PRAGMA journal_mode").fetchone() != ("delete",):
             raise DatabaseError(f"Staging database {staging}: expected DELETE journal mode")
-        _verify_connection(connection, prepared)
+        _verify_connection(connection, prepared, events)
 
 
 def _check_destination_state(destination: Path) -> None:
@@ -209,7 +249,9 @@ def _destination_lock(destination: Path) -> Iterator[None]:
             lock.unlink()
 
 
-def write_sqlite_database(prepared: PreparedTables, destination: Path) -> None:
+def write_sqlite_database(
+    prepared: PreparedTables, destination: Path, *, events: SnapshotEvents | None = None,
+) -> Publication:
     """Validate, stage, close, reopen read-only, verify, then atomically publish.
 
     Only files created by this operation are cleaned up. Existing destination
@@ -217,7 +259,7 @@ def write_sqlite_database(prepared: PreparedTables, destination: Path) -> None:
     """
     validate_sqlite_tables(prepared)
     staging: Path | None = None
-    published = False
+    publication = None
     try:
         destination = Path(destination).resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -226,15 +268,26 @@ def write_sqlite_database(prepared: PreparedTables, destination: Path) -> None:
                 descriptor, filename = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".staging.sqlite", dir=destination.parent)
                 staging = Path(filename)
                 os.close(descriptor)
-                _write_staging(prepared, staging)
-                _verify_database(prepared, staging)
+                written = _write_staging(prepared, staging, events)
+                if events:
+                    events.generated(written)
+                _verify_database(prepared, staging, events)
+                if events:
+                    events.verified()
+                try:
+                    destination.stat(follow_symlinks=False)
+                    replacing = True
+                except FileNotFoundError:
+                    replacing = False
+                result = Publication(replacing, staging.stat().st_size)
                 _check_destination_state(destination)
                 os.replace(staging, destination)
-                published = True
+                publication = result
             finally:
                 if staging is not None:
                     for owned in (staging, Path(str(staging) + "-journal")):
                         owned.unlink(missing_ok=True)
     except (DatabaseError, OSError, sqlite3.Error) as exc:
-        state = "published, but cleanup failed" if published else "not published; previous database preserved"
-        raise DatabaseError(f"Database {destination}: {state}: {exc}") from None
+        state = "published, but cleanup failed" if publication else "not published"
+        raise DatabaseError(f"Database {destination}: {state}: {exc}", publication=publication) from None
+    return publication

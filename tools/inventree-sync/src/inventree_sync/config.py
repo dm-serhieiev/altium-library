@@ -25,7 +25,7 @@ class InvenTreeSettings:
 
     def __post_init__(self) -> None:
         validate_base_url(self.base_url)
-        if self.auth not in {"basic", "token"}:
+        if not isinstance(self.auth, str) or self.auth not in {"basic", "token"}:
             raise ConfigError("inventree.auth: expected basic or token")
         if not isinstance(self.token_env, str) or not re.fullmatch(
             r"[A-Za-z_][A-Za-z0-9_]*", self.token_env
@@ -129,10 +129,13 @@ def validate_base_url(value: str) -> None:
 
 
 def read_token(settings: InvenTreeSettings) -> str:
-    """Read at the transport boundary; do not cache in the parsed configuration."""
-    token = os.environ.get(settings.token_env)
-    if not token or any(c.isspace() or ord(c) < 33 or ord(c) > 126 for c in token):
-        raise ConfigError("API token environment variable is missing, empty or invalid")
+    """Noninteractive callers require an explicit environment variable."""
+    return check_token(os.environ.get(settings.token_env))
+
+
+def check_token(token: str | None) -> str:
+    if not isinstance(token, str) or not token or any(c.isspace() or ord(c) < 33 or ord(c) > 126 for c in token):
+        raise ConfigError("API token is missing, blank or invalid. Check the configured environment variable.")
     return token
 
 
@@ -144,7 +147,7 @@ def load_config(path: str | Path) -> Config:
     except FileNotFoundError:
         raise ConfigError(
             f"Configuration file not found:\n{source}\n\n"
-            "Create config.toml in the same directory as inventree-sync.exe.\n"
+            "Restore the repository config.toml in the same directory as inventree-sync.exe.\n"
             "See tools/README.md for instructions."
         ) from None
     except (OSError, ValueError):
@@ -166,7 +169,7 @@ def _config_from_dict(raw: dict, source: Path) -> Config:
     server = sections["inventree"]
     allowed = {"base_url", "auth", "token_env", "connect_timeout", "read_timeout", "retries"}
     if set(server) - allowed:
-        raise ConfigError("Unsupported setting in [inventree]; credentials must use environment variables")
+        raise ConfigError("Unsupported setting in [inventree]. Do not put credentials in config.toml.")
     scope = sections["scope"]
     if set(scope) != {"root_category_path"}:
         raise ConfigError("[scope] requires only root_category_path; all-database syntax is not defined")
@@ -178,14 +181,11 @@ def _config_from_dict(raw: dict, source: Path) -> Config:
     settings = InvenTreeSettings(**server)
     sync = _path_section(raw, "sync", ("output", "dblib"), source.parent)
     libraries = _path_section(raw, "libraries", ("symbols", "footprints"), source.parent)
-    result = Config(
+    return Config(
         source, settings, ScopeSettings(tuple(root)),
         SyncSettings(**sync) if sync is not None else None,
         LibrarySettings(**libraries) if libraries is not None else None,
     )
-    if settings.auth == "token":
-        read_token(settings)  # Legacy mode only; never retain a token in Config.
-    return result
 
 
 def configuration_directory() -> Path:

@@ -4,13 +4,21 @@ from dataclasses import dataclass
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 from types import MappingProxyType
-from typing import Mapping
+from typing import Callable, Mapping
 
-from .models import ModelKind, ModelRef, Parameter, ParameterTemplate, Part, PreparedTable, PreparedTables, TableSchema
+from .models import (
+    ExcludedCategory, Exclusions, ModelKind, ModelRef, Parameter, ParameterTemplate,
+    Part, PreparedTable, PreparedTables, ValidationIssue,
+)
 from .retrieval import PreparedDataset
-from .schema import build_table_schemas
-from .validate import ExportValidationError, ModelReferenceError, validate_model_uniqueness, validate_row
+from .categories import ipn_issues, table_name_issues
+from .schema import EXCLUDED_EXPORT_PARAMETERS, schemas_for_groups, validate_source_groups
+from .validate import (
+    ComponentErrors, ExportValidationError, ModelReferenceError,
+    validate_model_uniqueness, validate_row,
+)
 
 
 # Suffix recognition only: these are not category schemas or conversion factors.
@@ -111,6 +119,14 @@ def parse_model_ref(value: str, kind: ModelKind) -> ModelRef:
     return ModelRef(kind, library + extension, model)
 
 
+class MissingLibraryError(ExportValidationError):
+    """A referenced library is missing or is not a regular file."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        super().__init__(f"Missing library file: {path}")
+
+
 def resolve_model_path(ref: ModelRef, layout: LibraryLayout) -> str:
     """Check a referenced library file and emit a Windows path relative to DbLib.
 
@@ -119,11 +135,15 @@ def resolve_model_path(ref: ModelRef, layout: LibraryLayout) -> str:
     directory = layout.symbols_dir if ref.kind == "symbol" else layout.footprints_dir
     library = directory / ref.library_filename
     try:
-        exists = library.is_file()
+        # Preserve inspection errors even on Python versions where is_file()
+        # maps access failures to False. Only confirmed absence is recoverable.
+        exists = stat.S_ISREG(library.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        exists = False
     except OSError as exc:
         raise ExportValidationError(f"Cannot check library file {library}: {exc.strerror}") from None
     if not exists:
-        raise ExportValidationError(f"Missing library file: {library}")
+        raise MissingLibraryError(library)
     try:
         relative = os.path.relpath(library, start=layout.dblib_path.parent)
     except ValueError:
@@ -131,87 +151,181 @@ def resolve_model_path(ref: ModelRef, layout: LibraryLayout) -> str:
     return str(PureWindowsPath(*Path(relative).parts))
 
 
+class _MissingAssignment(ExportValidationError):
+    """A required assignment is absent or blank on an otherwise readable Part."""
+
+
 def _required_ref(
-    name: str, kind: ModelKind, templates: Mapping[int, ParameterTemplate],
-    parameters: Mapping[int, Parameter], context: str,
+    name: str, kind: ModelKind, templates: Mapping[int, ParameterTemplate], matches: list[Parameter],
 ) -> ModelRef:
-    template_pks = [pk for pk in parameters if templates[pk].name == name]
-    if not template_pks:
+    if not matches:
         available = sorted(pk for pk, template in templates.items() if template.name == name)
         if not available:
-            raise ExportValidationError(f"{context}: missing required ParameterTemplate {name!r}")
-        raise ExportValidationError(f"{context}, template pks={available} name={name!r}: missing parameter assignment")
-    if len(template_pks) != 1:
-        raise ExportValidationError(f"{context}: ambiguous required ParameterTemplate name={name!r}, template pks={sorted(template_pks)}")
-    template_pk = template_pks[0]
-    parameter = parameters[template_pk]
-    source = f"{context}, template pk={template_pk} name={name!r}"
-    source += f", value={parameter.data!r} units={templates[template_pk].units!r}"
+            raise _MissingAssignment(f"missing required ParameterTemplate {name!r}")
+        raise _MissingAssignment(f"template pks={available} name={name!r}: missing parameter assignment")
+    if len(matches) != 1:
+        pks = sorted(p.template_pk for p in matches)
+        raise ExportValidationError(f"ambiguous required ParameterTemplate name={name!r}, template pks={pks}")
+    parameter = matches[0]
+    template = templates[parameter.template_pk]
+    source = f"template pk={template.pk} units={template.units!r}, parameter pk={parameter.pk}"
     if parameter.data is None or not parameter.data.strip():
-        raise ExportValidationError(f"{source}, parameter pk={parameter.pk}: required model reference is empty")
+        raise _MissingAssignment(f"{source}: required model reference is empty")
     try:
         return parse_model_ref(parameter.data, kind)
     except ModelReferenceError as exc:
-        raise ModelReferenceError(f"{source}, parameter pk={parameter.pk}: {exc}") from None
+        raise ModelReferenceError(f"{source}: {exc}") from None
 
 
-def _build_row(
-    part: Part, parameters: Mapping[int, Parameter], schema: TableSchema,
-    templates: Mapping[int, ParameterTemplate], context: str,
-    symbol: ModelRef, footprint: ModelRef, symbol_path: str, footprint_path: str,
-) -> Mapping[str, str | None]:
-    row: dict[str, str | None] = {
-        "IPN": part.ipn,
-        "Library Ref": symbol.model_name,
-        "Library Path": symbol_path,
-        "Footprint Ref": footprint.model_name,
-        "Footprint Path": footprint_path,
-        "InvenTree PK": str(part.pk),
-    }
-    for column in schema.columns:
-        if column.template_pk is not None:
-            parameter = parameters.get(column.template_pk)
-            template = templates[column.template_pk]
-            value = parameter.data if parameter is not None else None
+def _ordinary_values(
+    part: Part, parameters: Mapping[int, Parameter], path: str,
+    templates: Mapping[int, ParameterTemplate], issues: list[ValidationIssue],
+) -> dict[str, str | None]:
+    """Keep ordinary value checks independent of Altium eligibility."""
+    values = {}
+    for pk, parameter in parameters.items():
+        template = templates[pk]
+        if template.name in EXCLUDED_EXPORT_PARAMETERS:
+            continue
+        try:
+            values[template.name] = format_parameter_value(parameter.data, template.units)
+        except ExportValidationError as exc:
+            issues.append(ValidationIssue(
+                part, path, "Invalid parameter values",
+                f"template pk={template.pk} name={template.name!r}, units={template.units!r}: {exc}",
+                template.name, parameter.data, "Check the scalar value and template units in InvenTree.",
+            ))
+    return values
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedModel:
+    ref: ModelRef
+    path: str
+    value: str
+
+
+class _ModelChecks:
+    """Resolve both assignments independently. Register only complete pairs."""
+
+    def __init__(self, layout: LibraryLayout, issues: list[ValidationIssue]):
+        self.layout = layout
+        self.issues = issues
+        self.exclusions: list[ValidationIssue] = []
+        self.paths: dict[tuple[ModelKind, str], str | ExportValidationError] = {}
+        self.seen: dict[tuple[ModelKind, str], tuple[ModelRef, str]] = {}
+        self.users: dict[tuple[ModelKind, str], list[tuple[Part, str, str]]] = {}
+        self.conflicts: dict[tuple[ModelKind, str], str] = {}
+
+    def resolve(
+        self, kind: ModelKind, part: Part, path: str, parameters: Mapping[int, Parameter],
+        templates: Mapping[int, ParameterTemplate],
+    ) -> _ResolvedModel | None:
+        name = "Altium " + kind.title()
+        matches = [p for pk, p in parameters.items() if templates[pk].name == name]
+        value = matches[0].data if len(matches) == 1 else None
+        try:
+            ref = _required_ref(name, kind, templates, matches)
+        except (_MissingAssignment, ModelReferenceError) as exc:
+            problem = "Invalid model references" if isinstance(exc, ModelReferenceError) else "Missing Altium parameters"
+            self.exclusions.append(ValidationIssue(part, path, problem, str(exc), name, value,
+                                                   f"Set one {name} assignment as Library:Model."))
+            return None
+        except ExportValidationError as exc:
+            self.issues.append(ValidationIssue(part, path, "Ambiguous Altium parameters", str(exc), name))
+            return None
+
+        assert value is not None
+        key = (kind, ref.library_filename)
+        if key not in self.paths:
             try:
-                row[column.name] = format_parameter_value(value, template.units)
+                self.paths[key] = resolve_model_path(ref, self.layout)
             except ExportValidationError as exc:
-                raise ExportValidationError(
-                    f"{context}, template pk={template.pk} name={template.name!r}, "
-                    f"value={value!r} units={template.units!r}: {exc}"
-                ) from None
-    return MappingProxyType(row)
+                self.paths[key] = exc
+        result = self.paths[key]
+        if isinstance(result, MissingLibraryError):
+            self.exclusions.append(ValidationIssue(
+                part, path, "Missing library files", "Missing library file", name, value,
+                "Check the library directory and the assigned library basename.", expected_path=result.path,
+            ))
+            return None
+        if isinstance(result, ExportValidationError):
+            self.issues.append(ValidationIssue(part, path, "Library path errors", str(result), name, value))
+            return None
+        return _ResolvedModel(ref, result, value)
+
+    def register(self, part: Part, path: str, model: _ResolvedModel) -> None:
+        context = f"Part pk={part.pk} IPN={part.ipn!r}, category pk={part.category_pk} path={path!r}"
+        key = (model.ref.kind, model.ref.model_name.casefold())
+        self.users.setdefault(key, []).append((part, path, model.value))
+        try:
+            validate_model_uniqueness(model.ref, context, self.seen)
+        except ExportValidationError as exc:
+            self.conflicts[key] = str(exc)
+
+    def report_conflicts(self) -> None:
+        for key, reason in self.conflicts.items():
+            for part, path, value in self.users[key]:
+                self.issues.append(ValidationIssue(part, path, "Conflicting model references", reason,
+                                                   "Altium " + key[0].title(), value))
 
 
-def prepare_tables(dataset: PreparedDataset, layout: LibraryLayout) -> PreparedTables:
-    """Transform a 1B dataset without network access or output writes.
-
-    Either return a complete immutable export or raise ExportValidationError.
-    Category, column and row order are by category PK, template PK and Part PK.
-    """
-    schemas = build_table_schemas(dataset)
-    tables: list[PreparedTable] = []
-    seen_models: dict[tuple[ModelKind, str], tuple[ModelRef, str]] = {}
-    library_paths: dict[tuple[ModelKind, str], str] = {}
-    for schema in schemas:
-        rows: list[Mapping[str, str | None]] = []
-        for part in sorted(dataset.groups[schema.category_pk], key=lambda item: item.pk):
-            context = f"Part pk={part.pk} IPN={part.ipn!r}, category pk={schema.category_pk} path={schema.category_path!r}"
+def prepare_tables(
+    dataset: PreparedDataset, layout: LibraryLayout, *,
+    progress: Callable[[int, int], None] | None = None,
+) -> PreparedTables:
+    """Return a verified selection or fail without exposing an incomplete result."""
+    category_pks = validate_source_groups(dataset)
+    issues = ipn_issues(dataset.tree, dataset.parts.values())
+    checks = _ModelChecks(layout, issues)
+    eligible: dict[int, tuple[Part, ...]] = {}
+    fields: dict[int, dict[str, str | None]] = {}
+    processed = 0
+    for pk in category_pks:
+        path = dataset.tree.full_path(pk)
+        parts = dataset.groups[pk]
+        selected = []
+        for part in sorted(parts, key=lambda item: item.pk):
             parameters = dataset.parameters[part.pk]
-            symbol = _required_ref("Altium Symbol", "symbol", dataset.templates, parameters, context)
-            footprint = _required_ref("Altium Footprint", "footprint", dataset.templates, parameters, context)
-            for ref in (symbol, footprint):
-                validate_model_uniqueness(ref, context, seen_models)
-                key = (ref.kind, ref.library_filename)
-                if key not in library_paths:
-                    try:
-                        library_paths[key] = resolve_model_path(ref, layout)
-                    except ExportValidationError as exc:
-                        raise ExportValidationError(f"{context}, {ref.kind} reference {ref!r}: {exc}") from None
-            row = _build_row(part, parameters, schema, dataset.templates, context, symbol, footprint,
-                             library_paths[(symbol.kind, symbol.library_filename)],
-                             library_paths[(footprint.kind, footprint.library_filename)])
-            validate_row(row, schema.columns, context)
-            rows.append(row)
+            symbol = checks.resolve("symbol", part, path, parameters, dataset.templates)
+            footprint = checks.resolve("footprint", part, path, parameters, dataset.templates)
+            values = _ordinary_values(part, parameters, path, dataset.templates, issues)
+            if symbol and footprint:
+                checks.register(part, path, symbol)
+                checks.register(part, path, footprint)
+                selected.append(part)
+                fields[part.pk] = {
+                    "IPN": part.ipn, "Library Ref": symbol.ref.model_name, "Library Path": symbol.path,
+                    "Footprint Ref": footprint.ref.model_name, "Footprint Path": footprint.path,
+                    "InvenTree PK": str(part.pk), **values,
+                }
+            processed += 1
+            if progress:
+                progress(processed, len(dataset.parts))
+        if selected:
+            eligible[pk] = tuple(selected)
+
+    checks.report_conflicts()
+    issues.extend(table_name_issues(dataset.tree, eligible))
+    schemas = schemas_for_groups(dataset, eligible, issues)
+    skipped = {issue.part.pk for issue in checks.exclusions}
+    excluded_categories = tuple(
+        ExcludedCategory(dataset.tree.categories[pk], dataset.tree.full_path(pk), len(dataset.groups[pk]))
+        for pk in category_pks if pk not in eligible and all(part.pk in skipped for part in dataset.groups[pk])
+    )
+    exclusions = Exclusions(tuple(checks.exclusions), excluded_categories)
+    if issues or not schemas:
+        raise ComponentErrors(issues, processed, exclusions)
+    if skipped.intersection(fields) or set(fields).union(skipped) != set(dataset.parts):
+        raise ExportValidationError("Export selection does not account for every retrieved Part exactly once")
+
+    tables: list[PreparedTable] = []
+    for schema in schemas:
+        rows = []
+        for part in eligible[schema.category_pk]:
+            values = fields.pop(part.pk)
+            row = {column.name: values.get(column.name) for column in schema.columns}
+            validate_row(row, schema.columns, f"Part pk={part.pk} IPN={part.ipn!r}, {schema.category_path}")
+            rows.append(MappingProxyType(row))
         tables.append(PreparedTable(schema.category_pk, schema.name, schema.category_path, schema.columns, tuple(rows)))
-    return PreparedTables(tuple(tables))
+    return PreparedTables(tuple(tables), exclusions)

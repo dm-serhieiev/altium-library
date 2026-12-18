@@ -5,7 +5,7 @@ import pytest
 
 from inventree_sync.models import ModelRef, Parameter, ParameterTemplate, Part
 from inventree_sync.transform import LibraryLayout, format_parameter_value, parse_model_ref, prepare_tables, resolve_model_path
-from inventree_sync.validate import ExportValidationError, ModelReferenceError
+from inventree_sync.validate import ComponentErrors, ExportValidationError, ModelReferenceError
 
 
 @pytest.mark.parametrize("value,kind,filename,model", [
@@ -193,11 +193,22 @@ def test_required_parameters(export_dataset, library_layout, template_pk, defect
         del parameters[20][template_pk]
     else:
         parameters[20][template_pk] = replace(parameters[20][template_pk], data=defect)
-    with pytest.raises(ExportValidationError) as error:
-        prepare_tables(replace(export_dataset, parameters=parameters, templates=templates), library_layout)
-    message = str(error.value)
-    assert "Part pk=20" in message and "IPN=" in message
-    assert ("Altium Symbol" if template_pk == 10 else "Altium Footprint") in message
+    dataset = replace(export_dataset, parameters=parameters, templates=templates)
+    if defect == "no_template":
+        with pytest.raises(ComponentErrors, match="No eligible components") as error:
+            prepare_tables(dataset, library_layout)
+        exclusions = error.value.exclusions
+        assert exclusions.part_pks == {20, 21}
+        assert len(exclusions.categories) == 1
+    else:
+        result = prepare_tables(dataset, library_layout)
+        assert [row["InvenTree PK"] for row in result.tables[0].rows] == ["21"]
+        exclusions = result.exclusions
+        assert exclusions.part_pks == {20} and not exclusions.categories
+    issue = exclusions.issues[0]
+    assert issue.part == dataset.parts[20]
+    assert issue.parameter == ("Altium Symbol" if template_pk == 10 else "Altium Footprint")
+    assert issue.value == (None if defect in ("no_template", "no_assignment") else defect)
 
 
 def test_mandatory_template_name_is_exact(export_dataset, library_layout):
@@ -246,16 +257,21 @@ def test_input_unchanged_and_output_read_only(export_dataset, library_layout):
         result.tables[0].rows[0]["IPN"] = "Other"
 
 
-def test_later_failure_returns_no_partial_result_or_files(export_dataset, library_layout):
+def test_later_missing_library_excludes_part_and_its_unique_column_without_writes(export_dataset, library_layout):
     original = export_dataset.parameters[21][11]
     bad = {**export_dataset.parameters[21], 11: replace(original, data="Missing:RES_0805_H0.60")}
     dataset = replace(export_dataset, parameters={**export_dataset.parameters, 21: bad})
     root = library_layout.symbols_dir.parent
     before_files = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    result = None
-    with pytest.raises(ExportValidationError, match="Part pk=21.*Missing library file"):
-        result = prepare_tables(dataset, library_layout)
-    assert result is None
+    result = prepare_tables(dataset, library_layout)
+    assert result.exclusions.part_pks == {21}
+    issue, = result.exclusions.issues
+    assert issue.expected_path == library_layout.footprints_dir / "Missing.PcbLib"
+    assert issue.value == "Missing:RES_0805_H0.60"
+    assert "Missing library file" in issue.reason
+    table, = result.tables
+    assert [r["InvenTree PK"] for r in table.rows] == ["20"]
+    assert "Power Rating" not in {column.name for column in table.columns}
     assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before_files
     assert not library_layout.dblib_path.exists()
 
@@ -295,9 +311,9 @@ def test_missing_library_file(export_dataset, library_layout, kind, name, is_dir
 
 
 def test_file_check_failure_is_a_contextual_error(export_dataset, library_layout, monkeypatch):
-    def denied(path):
+    def denied(path, **kwargs):
         raise PermissionError(13, "Permission denied")
-    monkeypatch.setattr(Path, "is_file", denied)
+    monkeypatch.setattr(Path, "stat", denied)
     with pytest.raises(ExportValidationError, match="Part pk=20.*Cannot check library file"):
         prepare_tables(export_dataset, library_layout)
 
@@ -325,3 +341,88 @@ def test_invalid_source_part_pk_fails_export(export_dataset, library_layout, pk)
     dataset = replace(export_dataset, groups={2: (part, export_dataset.parts[21])})
     with pytest.raises(ExportValidationError, match="Part.pk must be a positive integer"):
         prepare_tables(dataset, library_layout)
+
+
+def test_identity_model_and_column_issues_are_combined(export_dataset, library_layout):
+    parts = {**export_dataset.parts, 21: replace(export_dataset.parts[21], ipn=export_dataset.parts[20].ipn.lower())}
+    templates = {**export_dataset.templates, 31: ParameterTemplate(31, "value", "")}
+    parameters = {pk: dict(values) for pk, values in export_dataset.parameters.items()}
+    parameters[21][10] = replace(parameters[21][10], data="Legacy:Resistor")
+    (library_layout.symbols_dir / "Legacy.SchLib").touch()
+    parts[22] = Part(22, "BAD-MODELS", 2)
+    parameters[22] = {
+        10: Parameter(210, 22, 10, "Missing:Resistor"),
+        11: Parameter(211, 22, 11, "Wrong:lowercase"),
+    }
+    dataset = replace(export_dataset, parts=parts, groups={2: tuple(parts.values())},
+                      templates=templates, parameters=parameters)
+    progress = []
+    with pytest.raises(ComponentErrors) as caught:
+        prepare_tables(dataset, library_layout, progress=lambda n, total: progress.append((n, total)))
+    error = caught.value
+    assert error.affected == {20, 21, 22} and error.total == 3
+    assert error.exclusions.part_pks == {22}
+    assert len(error.fatal_issues) == 6
+    assert progress == [(1, 3), (2, 3), (3, 3)]
+    assert {issue.kind for issue in error.issues} == {
+        "Duplicate IPNs", "Invalid or conflicting columns", "Invalid model references",
+        "Missing library files", "Conflicting model references",
+    }
+    assert len(error.issues) == 8
+
+
+def test_excluded_part_cannot_define_schema_or_conflict_with_eligible_model(export_dataset, library_layout):
+    templates = {**export_dataset.templates, 31: ParameterTemplate(31, "VALUE", "")}
+    original = export_dataset.parameters[20]
+    excluded = {**original, 10: replace(original[10], data="Typo:Resistor")}
+    dataset = replace(export_dataset, templates=templates, parameters={**export_dataset.parameters, 20: excluded})
+    prepared = prepare_tables(dataset, library_layout)
+    table, = prepared.tables
+    assert [c.name for c in table.columns[6:]] == ["Value", "Power Rating"]
+    assert [r["InvenTree PK"] for r in table.rows] == ["21"]
+    issue, = prepared.exclusions.issues
+    assert issue.expected_path == library_layout.symbols_dir / "Typo.SchLib"
+    assert issue.kind == "Missing library files"
+
+
+@pytest.mark.parametrize("defect", ["bad_index", "duplicate_ipn", "bad_units", "ambiguous"])
+def test_model_exclusion_never_hides_fatal_source_errors(export_dataset, library_layout, defect):
+    templates = dict(export_dataset.templates)
+    parts = dict(export_dataset.parts)
+    original = export_dataset.parameters[21]
+    bad = {**original, 11: replace(original[11], data=None)}
+    if defect == "bad_index":
+        bad[11] = replace(bad[11], part_pk=20)
+        reason = "belongs to Part"
+    elif defect == "duplicate_ipn":
+        parts[21] = replace(parts[21], ipn=parts[20].ipn.lower())
+        reason = "duplicate IPN"
+    elif defect == "bad_units":
+        bad[35] = replace(bad[35], data="5 V")
+        reason = "conflicting physical unit"
+    else:
+        templates[80] = ParameterTemplate(80, "Altium Symbol", "")
+        bad[80] = Parameter(200, 21, 80, "Passives:Resistor")
+        reason = "ambiguous required ParameterTemplate"
+    dataset = replace(export_dataset, parts=parts, groups={2: tuple(parts.values())}, templates=templates,
+                      parameters={**export_dataset.parameters, 21: bad})
+    with pytest.raises(ExportValidationError, match=reason):
+        prepare_tables(dataset, library_layout)
+
+
+def test_inaccessible_library_is_fatal_even_with_other_eligible_parts(export_dataset, library_layout, monkeypatch):
+    original_stat = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path.name == "Restricted.SchLib":
+            raise PermissionError(13, "Permission denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    part = export_dataset.parameters[21]
+    bad = {**part, 10: replace(part[10], data="Restricted:Different")}
+    dataset = replace(export_dataset, parameters={**export_dataset.parameters, 21: bad})
+    with pytest.raises(ComponentErrors, match="Cannot check library file") as error:
+        prepare_tables(dataset, library_layout)
+    assert not error.value.exclusions.issues
+    assert error.value.affected == {21}

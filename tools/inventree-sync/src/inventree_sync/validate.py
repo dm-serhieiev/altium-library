@@ -3,11 +3,29 @@
 import re
 from typing import Mapping
 
-from .models import ColumnDefinition, ModelKind, ModelRef, Parameter, ParameterTemplate, Part, TECHNICAL_COLUMNS
+from .models import (
+    ColumnDefinition, Exclusions, ModelKind, ModelRef, Parameter, ParameterTemplate,
+    Part, TECHNICAL_COLUMNS, ValidationIssue,
+)
 
 
 class ExportValidationError(ValueError):
     """The complete logical export cannot be prepared from the supplied data."""
+
+
+class ComponentErrors(ExportValidationError):
+    """Fatal issues and any independently collected Altium exclusions."""
+
+    def __init__(self, issues: list[ValidationIssue], total: int, exclusions: Exclusions = Exclusions()):
+        self.fatal_issues = tuple(issues)
+        self.exclusions = exclusions
+        self.issues = self.fatal_issues + exclusions.issues
+        self.total = total
+        self.affected = frozenset(issue.part.pk for issue in self.issues)
+        reasons = [issue.describe() for issue in self.issues]
+        if len(exclusions.part_pks) == total:
+            reasons.insert(0, "No eligible components remain in the selected scope.")
+        super().__init__("\n".join(reasons))
 
 
 class SchemaError(ExportValidationError):
@@ -34,18 +52,25 @@ def validate_column_name(name: str) -> None:
 
 
 def validate_columns(columns: tuple[ColumnDefinition, ...], context: str) -> None:
+    for _, message in column_problems(columns, context):
+        raise SchemaError(message)
+
+
+def column_problems(columns: tuple[ColumnDefinition, ...], context: str):
+    """Return the source template IDs and description for each invalid column."""
     seen: dict[str, ColumnDefinition] = {}
     for column in columns:
         source = f"template pk={column.template_pk}" if column.template_pk is not None else "technical column"
         try:
             validate_column_name(column.name)
         except SchemaError as exc:
-            raise SchemaError(f"{context}, {source}: {exc}") from None
+            yield (column.template_pk,), f"{context}, {source}: {exc}"
+            continue
         key = column.name.casefold()
         if key in seen:
             previous = seen[key]
             origin = f"template pk={previous.template_pk}" if previous.template_pk is not None else "technical column"
-            raise SchemaError(
+            yield (column.template_pk, previous.template_pk), (
                 f"{context}: column {column.name!r} ({source}) conflicts with "
                 f"{previous.name!r} ({origin})"
             )
@@ -55,9 +80,8 @@ def validate_columns(columns: tuple[ColumnDefinition, ...], context: str) -> Non
 def validate_parameter_references(
     part: Part, parameters: Mapping[int, Parameter],
     templates: Mapping[int, ParameterTemplate], context: str,
-) -> set[int]:
-    """Check references while discovering the actual templates used by one Part."""
-    referenced: set[int] = set()
+) -> None:
+    """Check every source reference, including those on Parts later excluded."""
     for template_pk, parameter in parameters.items():
         source = f"{context}, parameter pk={parameter.pk} template pk={parameter.template_pk}"
         if parameter.part_pk != part.pk:
@@ -71,8 +95,6 @@ def validate_parameter_references(
             raise SchemaError(f"{source}: template index resolves to different pk={template.pk}")
         if parameter.data is not None and not isinstance(parameter.data, str):
             raise SchemaError(f"{source} name={template.name!r}: data must be str or None")
-        referenced.add(template_pk)
-    return referenced
 
 
 def validate_model_uniqueness(

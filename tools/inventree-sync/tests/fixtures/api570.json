@@ -1,0 +1,28 @@
+{
+  "headers": {"X-InvenTree-Version": "1.7.3", "X-InvenTree-API": "570"},
+  "categories": [
+    {"pk": 1, "name": "Components", "parent": null, "level": 0},
+    {"pk": 2, "name": "Resistors", "parent": 1, "level": 1}
+  ],
+  "pages": [
+    {
+      "count": 2,
+      "next": "?category=1&cascade=true&parameters=true&offset=1&limit=1",
+      "previous": null,
+      "results": [{
+        "pk": 20, "IPN": "RES-10K-1%-0603", "category": 2, "active": true,
+        "parameters": [{
+          "pk": 41, "template": 30, "model_type": "part.part", "model_id": 20,
+          "data": "10 kΩ", "data_numeric": 10000, "note": "",
+          "template_detail": {"pk": 30, "name": "Resistance", "units": "ohm", "model_type": "part.part", "enabled": true}
+        }]
+      }]
+    },
+    {
+      "count": 2,
+      "next": null,
+      "previous": "?category=1&cascade=true&parameters=true&limit=1",
+      "results": [{"pk": 21, "IPN": "RES-1K-1%-0603", "category": 2, "parameters": []}]
+    }
+  ]
+}

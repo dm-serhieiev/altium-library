@@ -4,14 +4,14 @@ on:
   push:
     paths:
       - 'tools/inventree-sync/**'
-      - 'tools/config.example.toml'
+      - 'tools/config.toml'
       - 'tools/README.md'
       - '.gitignore'
       - '.github/workflows/inventree-sync-windows.yml'
   pull_request:
     paths:
       - 'tools/inventree-sync/**'
-      - 'tools/config.example.toml'
+      - 'tools/config.toml'
       - 'tools/README.md'
       - '.gitignore'
       - '.github/workflows/inventree-sync-windows.yml'

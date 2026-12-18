@@ -7,7 +7,7 @@ from typing import Mapping
 
 from requests.auth import HTTPBasicAuth
 
-from .api import InvenTreeClient
+from .api import InvenTreeClient, RetrievalEvents
 from .categories import CategoryTree, build_category_tree, group_parts, validate_part_placement
 from .config import Config, load_config
 from .models import Parameter, ParameterTemplate, Part
@@ -28,17 +28,23 @@ class PreparedDataset:
     groups: Mapping[int, tuple[Part, ...]]  # Non-empty leaf category PK -> Parts
 
 
-def retrieve_dataset(config_path: str | Path | Config, auth: HTTPBasicAuth | None = None) -> PreparedDataset:
+def retrieve_dataset(
+    config_path: str | Path | Config, auth: HTTPBasicAuth | None = None, *,
+    token: str | None = None, events: RetrievalEvents | None = None,
+    for_export: bool = False,
+) -> PreparedDataset:
     """Load config and fetch exactly categories plus scoped, nested Parts.
 
-    Return only after all pages and local validations succeed. There is no
+    Export defers identifier diagnostics to prepare_tables for a combined report. No
     automatic fallback to standalone parameter/template endpoints.
     """
     config = config_path if isinstance(config_path, Config) else load_config(config_path)
-    with InvenTreeClient(config.inventree, auth=auth) as client:
+    with InvenTreeClient(config.inventree, auth=auth, token=token, events=events) as client:
         tree = build_category_tree(client.iter_categories())
         root_pk = tree.resolve_path(config.scope.root_category_path)
         scope = tree.subtree(root_pk)
+        if events:
+            events.categories(tree.full_path(root_pk), root_pk, len(tree.categories), len(scope))
         parts: dict[int, Part] = {}
         parameters: dict[int, Mapping[int, Parameter]] = {}
         templates: dict[int, ParameterTemplate] = {}
@@ -46,7 +52,7 @@ def retrieve_dataset(config_path: str | Path | Config, auth: HTTPBasicAuth | Non
         parameter_sources: dict[int, int] = {}
         for item in client.iter_parts_with_parameters(root_pk):
             part = item.part
-            validate_part_placement(part, tree, scope)
+            validate_part_placement(part, tree, scope, check_ipn=False)
             if part.pk in parts:
                 raise DatasetError(f"Duplicate Part pk={part.pk} IPN={part.ipn!r}")
             parts[part.pk] = part
@@ -69,7 +75,7 @@ def retrieve_dataset(config_path: str | Path | Config, auth: HTTPBasicAuth | Non
                 parameter_sources[parameter.pk] = part.pk
                 part_parameters[parameter.template_pk] = parameter
             parameters[part.pk] = MappingProxyType(part_parameters)
-        groups = group_parts(parts.values(), tree, root_pk)
+        groups = group_parts(parts.values(), tree, root_pk, defer_identifiers=for_export)
     return PreparedDataset(
         tree, root_pk, scope, MappingProxyType(parts), MappingProxyType(parameters),
         MappingProxyType(templates), MappingProxyType(groups),

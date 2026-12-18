@@ -287,7 +287,7 @@ def test_basic_authentication_diagnostics(monkeypatch, runtime_auth, status, cha
     assert session.get.call_count == 1
 
 
-@pytest.mark.parametrize("exception,reason", [(requests.Timeout, "timed out"), (requests.ConnectionError, "connection or TLS"), (requests.RequestException, "transport failure")])
+@pytest.mark.parametrize("exception,reason", [(requests.Timeout, "timed out"), (requests.ConnectionError, "Connection failed"), (requests.RequestException, "transport failure")])
 def test_basic_transport_errors_never_echo_credentials(monkeypatch, runtime_auth, exception, reason, caplog):
     session = Mock()
     monkeypatch.setattr(requests, "Session", Mock(return_value=session))
@@ -297,3 +297,65 @@ def test_basic_transport_errors_never_echo_credentials(monkeypatch, runtime_auth
             list(client.iter_categories())
     assert runtime_auth.password not in str(error.value) + caplog.text
 
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("dns", "DNS resolution"), ("tcp", "TCP connection"), ("connect", "Connection timed out"),
+    ("read", "Read timed out"), ("tls", "TLS handshake"), (10, "expired"), (20, "Untrusted issuer"),
+    (0x800B0109, "Untrusted issuer"), (0x800B010F, "hostname mismatch"), (62, "hostname mismatch"),
+    (0x800B0101, "not yet valid"), (999, "certificate verification failed"),
+])
+def test_transport_classification(transport, runtime_token, kind, expected):
+    import socket
+    import ssl
+    import urllib3
+
+    client, session, sleep = transport
+    detail = f"https://someone:{runtime_token}@example.invalid/?token={runtime_token}"
+    if isinstance(kind, int):
+        error = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] " + detail)
+        error.verify_code = kind
+        failure = requests.exceptions.SSLError(urllib3.exceptions.MaxRetryError(
+            None, detail, urllib3.exceptions.SSLError(error)))
+    else:
+        failure = {
+            "dns": requests.ConnectionError(socket.gaierror(detail)),
+            "tcp": requests.ConnectionError(ConnectionRefusedError(detail)),
+            "connect": requests.ConnectTimeout(detail),
+            "read": requests.ConnectionError(urllib3.exceptions.ReadTimeoutError(None, detail, detail)),
+            "tls": requests.exceptions.SSLError(detail),
+        }[kind]
+    session.get.side_effect = failure
+    with pytest.raises(APIError, match=expected) as exc:
+        list(client.iter_categories())
+    assert runtime_token not in str(exc.value) and "https://" not in str(exc.value)
+    sleep.assert_not_called()
+
+
+def test_retry_progress_counts_only_accepted_pages(transport, fixture_record):
+    from unittest.mock import call
+
+    client, session, _ = transport
+    events = client.events = Mock()
+    sample = fixture_record("api570")
+    first, last = sample["pages"]
+    session.get.side_effect = [response(first), response(status=503), response(last)]
+    items = list(client.iter_parts_with_parameters(1))
+    assert items[0].parameters[0].data == "10 kΩ"
+    assert items[0].templates[0].units == "ohm"
+    assert items[1].parameters == ()
+    assert session.get.call_count == 3
+    assert events.method_calls == [call.page("part/", 1, 1, 2), call.retry("part/", 503, 1, 1.0),
+                                   call.page("part/", 2, 2, 2)]
+    for request in session.get.call_args_list:
+        query = dict(parse_qsl(urlsplit(request.args[0]).query))
+        assert query["category"] == "1" and query["parameters"] == query["cascade"] == "true"
+
+
+def test_invalid_last_page_is_never_counted(transport):
+    client, session, _ = transport
+    events = client.events = Mock()
+    session.get.return_value = response({"count": 2, "results": [category(1)], "next": None})
+    with pytest.raises(APIError, match="pagination count"):
+        list(client.iter_categories())
+    events.page.assert_not_called()

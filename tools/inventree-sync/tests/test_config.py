@@ -23,10 +23,10 @@ def test_config_contains_no_credentials(tmp_path, runtime_token, monkeypatch):
     assert runtime_token not in repr(asdict(config))
 
 
-def test_missing_environment(tmp_path, monkeypatch):
+def test_configuration_does_not_acquire_credentials(tmp_path, monkeypatch):
     monkeypatch.delenv("INVENTREE_API_TOKEN", raising=False)
-    with pytest.raises(ConfigError, match="environment variable"):
-        load_config(write_config(tmp_path, 'auth = "token"'))
+    settings = load_config(write_config(tmp_path, 'auth = "token"')).inventree
+    assert settings.token_env == "INVENTREE_API_TOKEN"
 
 
 def test_custom_environment(tmp_path, monkeypatch, runtime_token):
@@ -70,9 +70,11 @@ def test_secret_in_config_rejected(tmp_path, runtime_token):
     assert runtime_token not in str(error.value)
 
 
-def test_example_config(runtime_token):
-    config = load_config(Path(__file__).parents[2] / "config.example.toml")
+def test_repository_config(runtime_token):
+    config = load_config(Path(__file__).parents[2] / "config.toml")
     assert config.scope.root_category_path == ("Electronic Components",)
+    assert config.inventree == InvenTreeSettings("https://inventree.sepulkarium.kpi.ua/")
+    assert config.inventree.auth == "basic"
 
 
 @pytest.mark.parametrize("content", ["", "inventree = 3", "[inventree]\n[scope]\nroot_category_path = [\"Root\"]"])
@@ -174,7 +176,6 @@ def test_configuration_discovery_ignores_cwd_parents_and_extraction_dir(tmp_path
     unrelated.mkdir()
     for directory in (tmp_path, tool.parent, unrelated):
         (directory / "config.toml").write_text("invalid fallback", encoding="utf-8")
-        (directory / "config.example.toml").write_text("invalid example", encoding="utf-8")
     monkeypatch.chdir(unrelated)
     monkeypatch.setattr(module.sys, "frozen", frozen, raising=False)
     monkeypatch.setattr(module.sys, "_MEIPASS", str(unrelated), raising=False)
@@ -184,8 +185,8 @@ def test_configuration_discovery_ignores_cwd_parents_and_extraction_dir(tmp_path
     assert not (tool / "config.toml").exists()
 
 
-def test_example_paths_target_repository_directories():
-    example = Path(__file__).parents[2] / "config.example.toml"
+def test_repository_paths_target_repository_directories():
+    example = Path(__file__).parents[2] / "config.toml"
     config = load_config(example)
     root = example.parent.parent
     assert config.sync.output == root / "database" / "components.sqlite"

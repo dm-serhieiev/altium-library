@@ -1,6 +1,8 @@
 """Minimal immutable models, independent of transport field names."""
 
 from dataclasses import dataclass
+from pathlib import Path
+import re
 from typing import Literal, Mapping
 
 
@@ -88,6 +90,51 @@ class PreparedTable:
 
 
 @dataclass(frozen=True, slots=True)
+class ValidationIssue:
+    part: Part
+    category_path: str
+    kind: str
+    reason: str
+    parameter: str | None = None
+    value: str | None = None
+    suggestion: str | None = None
+    expected_path: Path | None = None
+
+    def describe(self) -> str:
+        source = (f"Part pk={self.part.pk} IPN={self.part.ipn!r}, category pk={self.part.category_pk} "
+                  f"path={self.category_path!r}")
+        if self.parameter:
+            source += f", parameter={self.parameter!r}"
+        if self.parameter and re.search(r"passw(or)?d|token|secret|cookie|authorization|api[ _-]?key",
+                                        self.parameter, re.IGNORECASE):
+            return f"{source}: sensitive parameter details withheld"
+        if self.value is not None:
+            source += f", value={self.value!r}"
+        if self.expected_path is not None:
+            source += f", expected library file={self.expected_path}"
+        return f"{source}: {self.reason}"
+
+
+@dataclass(frozen=True, slots=True)
+class ExcludedCategory:
+    category: Category
+    path: str
+    source_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class Exclusions:
+    """Each issue points to a Part. A Part may have more than one issue."""
+
+    issues: tuple[ValidationIssue, ...] = ()
+    categories: tuple[ExcludedCategory, ...] = ()
+
+    @property
+    def part_pks(self) -> frozenset[int]:
+        return frozenset(issue.part.pk for issue in self.issues)
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedTables:
     tables: tuple[PreparedTable, ...]
-
+    exclusions: Exclusions = Exclusions()

@@ -4,20 +4,29 @@ from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import logging
+import re
 import time
-from typing import TypeVar
+from typing import Protocol, TypeVar
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from requests.auth import HTTPBasicAuth
 
 from . import adapters
-from .config import ConfigError, InvenTreeSettings, read_token
+from .config import ConfigError, InvenTreeSettings, check_token, read_token
+from .transport import SystemTrustAdapter, network_error
 from .models import Category, Parameter, ParameterTemplate, Part, PartWithParameters
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", Category, Part, ParameterTemplate, Parameter, PartWithParameters)
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+class RetrievalEvents(Protocol):
+    def version(self, label: str, value: str) -> None: ...
+    def page(self, endpoint: str, number: int, accepted: int, total: int | None) -> None: ...
+    def retry(self, endpoint: str, status: int, attempt: int, delay: float) -> None: ...
+    def categories(self, path: str, root: int, count: int, scope: int) -> None: ...
 
 
 class APIError(RuntimeError):
@@ -46,16 +55,25 @@ class InvenTreeClient:
     """Use as a context manager; consume iterators fully before using a dataset.
 
     Supports the modern wire contract in adapters.py, not every InvenTree release.
-    Basic credentials are supplied explicitly; token mode is legacy opt-in.
+    Basic credentials are supplied explicitly. Token mode also supports automation.
     """
 
-    def __init__(self, settings: InvenTreeSettings, auth: HTTPBasicAuth | None = None):
+    def __init__(
+        self, settings: InvenTreeSettings, auth: HTTPBasicAuth | None = None, *,
+        token: str | None = None, events: RetrievalEvents | None = None,
+    ):
+        self.events = events
+        self._versions: dict[str, str] = {}
         self.settings = settings
         if settings.auth == "basic":
+            if token is not None:
+                raise ConfigError("Do not supply a token with Basic authentication")
             if not isinstance(auth, HTTPBasicAuth) or not isinstance(auth.username, str) or not auth.username.strip() or ":" in auth.username:
                 raise ConfigError("Basic Authentication requires a nonempty username without a colon")
-            if not isinstance(auth.password, str) or not auth.password:
+            if not isinstance(auth.password, str) or not auth.password.strip():
                 raise ConfigError("Basic Authentication requires a nonempty password")
+            if any(ord(c) < 32 or ord(c) == 127 for c in auth.username + auth.password):
+                raise ConfigError("Basic credentials must not contain control characters")
             try:
                 auth.username.encode("latin-1")
                 auth.password.encode("latin-1")
@@ -67,11 +85,14 @@ class InvenTreeClient:
             if auth is not None:
                 raise ConfigError("Do not supply Basic credentials with token authentication")
             self._auth = None
-            self._headers = {"Authorization": f"Token {read_token(settings)}"}
+            value = read_token(settings) if token is None else check_token(token)
+            self._headers = {"Authorization": f"Token {value}"}
         self._api_root = settings.base_url.rstrip("/") + "/api/"
         self._session = requests.Session()
         # Avoid implicit .netrc authentication, cookies and environment TLS overrides.
         self._session.trust_env = False
+        if urlsplit(self._api_root).scheme == "https":
+            self._session.mount("https://", SystemTrustAdapter())
 
     def __enter__(self) -> "InvenTreeClient":
         return self
@@ -110,6 +131,18 @@ class InvenTreeClient:
             {"model_type": adapters.PART_MODEL_TYPE},
         )
 
+    def _versions_from(self, response: requests.Response) -> None:
+        if not self.events:
+            return
+        for header, label, pattern in (
+            ("X-InvenTree-Version", "InvenTree version", r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}"),
+            ("X-InvenTree-API", "InvenTree API version", r"[0-9]{1,6}"),
+        ):
+            value = response.headers.get(header)
+            if isinstance(value, str) and re.fullmatch(pattern, value) and self._versions.get(header) != value:
+                self._versions[header] = value
+                self.events.version(label, value)
+
     def _get_json(self, url: str, endpoint: str) -> object:
         for attempt in range(self.settings.retries + 1):
             try:
@@ -121,26 +154,24 @@ class InvenTreeClient:
                     verify=True,
                     allow_redirects=False,
                 )
-            except requests.Timeout:
-                raise APIError(f"GET {endpoint}: request timed out") from None
-            except requests.ConnectionError:
-                raise APIError(f"GET {endpoint}: connection or TLS failure") from None
-            except requests.RequestException:
-                raise APIError(f"GET {endpoint}: HTTP transport failure") from None
+            except (requests.RequestException, OSError) as exc:
+                raise APIError(network_error(exc)) from None
             try:
+                self._versions_from(response)
                 status = response.status_code
                 if status == 401:
                     challenge = response.headers.get("WWW-Authenticate", "")
                     if isinstance(challenge, str) and challenge.lower().startswith(("digest ", "negotiate", "bearer ")) and self.settings.auth == "basic":
                         raise APIError(f"GET {endpoint}: HTTP 401, server requires an authentication method unsupported by Basic mode")
-                    raise APIError(f"GET {endpoint}: HTTP 401, authentication failed. Check your username and password (or legacy token); confirm the server permits the selected authentication method.")
+                    raise APIError(f"GET {endpoint}: HTTP 401, authentication failed. Check credentials and whether server policy allows the selected method.")
                 if status == 403:
                     raise APIError(f"GET {endpoint}: HTTP 403, insufficient permissions for this operation")
                 if status in _RETRY_STATUSES and attempt < self.settings.retries:
                     delay = _retry_delay(response.headers.get("Retry-After"), attempt)
                 elif status != 200:
                     # Never display response bodies, redirect locations or request headers.
-                    raise APIError(f"GET {endpoint}: HTTP {status}; no complete dataset available")
+                    reason = "server error" if 500 <= status < 600 else "unexpected HTTP response"
+                    raise APIError(f"GET {endpoint}: HTTP {status}, {reason}. No complete dataset available.")
                 else:
                     try:
                         return response.json()
@@ -149,7 +180,10 @@ class InvenTreeClient:
             finally:
                 response.close()
                 self._session.cookies.clear()
-            logger.warning("GET %s: HTTP %d; retry %d", endpoint, status, attempt + 1)
+            if self.events:
+                self.events.retry(endpoint, status, attempt + 1, delay)
+            else:
+                logger.warning("GET %s: HTTP %d; retry %d", endpoint, status, attempt + 1)
             time.sleep(delay)
         raise AssertionError("Retry loop exhausted unexpectedly")
 
@@ -233,5 +267,9 @@ class InvenTreeClient:
                 yield item
             if total is not None and (len(seen_pks) > total or (next_url is None and len(seen_pks) != total)):
                 raise APIError(f"GET {endpoint}: incomplete/inconsistent pagination count")
+            if next_url in visited:
+                raise APIError(f"GET {endpoint}: repeated/cyclic pagination")
+            if self.events:
+                self.events.page(endpoint, len(visited), len(seen_pks), total)
             url = next_url
 

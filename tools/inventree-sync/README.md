@@ -14,7 +14,7 @@ InvenTree REST API
     -> Altium DbLib through SQLite ODBC
 ```
 
-One Part becomes one row. One populated leaf category becomes one table, named exactly after that category. Stock Items, Manufacturer Parts and Supplier Parts do not create additional rows. SQLite is the only backend; generation uses standard-library `sqlite3`.
+Each eligible Part becomes one row. Each leaf containing eligible Parts becomes one table named exactly after that category. Stock Items, Manufacturer Parts and Supplier Parts do not create additional rows. SQLite is the only backend; generation uses standard-library `sqlite3`.
 
 The application never writes to InvenTree or edits Altium/3D files. It does not parse Markdown as component data, reconstruct category inheritance, derive parameters from IPNs or preserve manual database edits. Each successful synchronization publishes a complete replacement snapshot.
 
@@ -24,6 +24,8 @@ The application never writes to InvenTree or edits Altium/3D files. It does not 
 |---|---|
 | `cli.py` | Arguments, command orchestration, secure input and exit codes |
 | `console.py`, `src/run.py` | Frozen Windows console ownership and final pause |
+| `reporting.py`, `runlog.py` | Command-specific stages, counts, progress, sanitized console and per-run logging |
+| `transport.py` | Per-client system certificate trust and safe exception classification |
 | `config.py` | Fixed configuration location, validation and path resolution |
 | `api.py` | Read-only HTTP, authentication, pagination, redirects and retries |
 | `adapters.py` | API-specific JSON validation and conversion to internal records |
@@ -37,9 +39,9 @@ The application never writes to InvenTree or edits Altium/3D files. It does not 
 
 Raw API JSON stays in the HTTP/adapter boundary. `prepare_tables(dataset, layout)` remains a separate Python API: no HTTP, SQL, output directories or database writes. Its only filesystem work checks referenced library files. It returns complete prepared tables or raises a contextual error.
 
-`PreparedDataset` contains the category tree, root PK, scope PKs, Parts indexed by PK, parameters indexed by Part PK and template PK, referenced templates indexed by PK, and leaf-category groups. Frozen records/read-only mappings retain original source text. `PreparedTables` contains immutable schemas and rows, without a database connection.
+`PreparedDataset` contains the category tree, root PK, scope PKs, Parts indexed by PK, parameters indexed by Part PK and template PK, referenced templates indexed by PK, and leaf-category groups. Frozen records/read-only mappings retain original source text. `PreparedTables` contains immutable schemas, rows and an exclusion report. The report stays outside SQLite.
 
-The logical records are `ColumnDefinition(name, template_pk)`, `TableSchema(category_pk, name, category_path, columns)`, `PreparedTable(category_pk, name, category_path, columns, rows)` and `PreparedTables(tables)`. A technical column has `template_pk=None`; a dynamic column has its positive template PK. Collections are tuples; prepared rows are read-only mappings of `str` to `str | None`.
+The logical records are `ColumnDefinition(name, template_pk)`, `TableSchema(category_pk, name, category_path, columns)`, `PreparedTable(category_pk, name, category_path, columns, rows)` and `PreparedTables(tables, exclusions=Exclusions())`. A technical column has `template_pk=None`; a dynamic column has its positive template PK. Collections are tuples; prepared rows are read-only mappings of `str` to `str | None`.
 
 Public pipeline entry points are `retrieve_dataset(config_path, auth=None)` (accepting a path or Config object), `build_table_schemas(dataset)`, `prepare_tables(dataset, layout)`, `validate_sqlite_tables(prepared)` and `write_sqlite_database(prepared, destination)`. Basic-mode Python callers must supply the runtime `HTTPBasicAuth`; retrieval does not prompt for it. `ExportValidationError` is the logical validation base, with `SchemaError` and `ModelReferenceError` specializations; publication failures use `DatabaseError`. No stage returns a partial result after failure.
 
@@ -47,8 +49,8 @@ Public pipeline entry points are `retrieve_dataset(config_path, auth=None)` (acc
 
 ```text
 tools/
-├── config.example.toml         # tracked manual reference
-├── config.toml                 # ignored local configuration
+├── config.toml                 # tracked, credential-free settings
+├── logs/                       # runtime only, ignored
 ├── inventree-sync.exe          # tracked verified executable
 └── inventree-sync/
     ├── README.md
@@ -61,7 +63,7 @@ tools/
     └── tests/
 ```
 
-Use Python 3.11+. Runtime HTTP uses requests; dependency versions and test/build extras are defined in [pyproject.toml](pyproject.toml). PyInstaller is build-only. From the repository root:
+Use Python 3.11+. HTTP uses Requests, urllib3 2.x and truststore 0.10.5. The test extra includes pytest and trustme for loopback certificates. Dependency versions and test/build extras are defined in [pyproject.toml](pyproject.toml). PyInstaller is build-only. From the repository root:
 
 ```powershell
 python -m venv tools/inventree-sync/.venv
@@ -74,13 +76,13 @@ Reuse this environment for development, tests and builds. The ODBC utility has i
 
 ## Configuration
 
-Frozen execution reads only `Path(sys.executable).resolve().parent / 'config.toml'`. Source execution resolves repository `tools/config.toml` from the module location. Neither mode searches cwd, parent directories, PyInstaller extraction or the example file. There is no public configuration-path argument. Internal explicit-path loading remains available for tests.
+Frozen execution reads only `Path(sys.executable).resolve().parent / 'config.toml'`. Source execution resolves repository `tools/config.toml` from the module location. Neither mode searches cwd, parent directories or PyInstaller extraction. There is no public configuration-path argument. Internal explicit-path loading remains available for tests.
 
-A missing file fails with code `2` and points to the [user guide](../README.md). Runtime never generates or edits configuration. Copy [config.example.toml](../config.example.toml) manually and customize it without overwriting an existing local file:
+A missing file fails with code `2` and points to the [user guide](../README.md). Runtime never generates or edits configuration. The repository ships a ready-to-use [config.toml](../config.toml). Preserve any previous local overrides separately before updating your checkout.
 
 ```toml
 [inventree]
-base_url = "https://inventree.example.com"
+base_url = "https://inventree.sepulkarium.kpi.ua/"
 auth = "basic"
 connect_timeout = 10
 read_timeout = 60
@@ -102,7 +104,7 @@ All relative filesystem paths are relative to the TOML directory; absolute paths
 
 `inspect` needs only the InvenTree and scope sections. `validate` and `sync` also require every sync/library field. Output must end in `.sqlite` or `.sqlite3`, case-insensitively. Other extensions and paths overwriting configuration or DbLib fail before authentication, retrieval or writes. There is no backend selector or active/template/virtual Part filter.
 
-Keep local configuration untracked and credential-free. Explicit legacy `auth = "token"` reads the environment variable named by `token_env` (default `INVENTREE_API_TOKEN`). Basic mode needs neither a token nor an environment variable.
+The tracked file contains settings only. Parsing never reads credentials or prompts. Keep passwords, usernames and tokens out of Git. The optional `token_env` value is a variable name.
 
 Use the server URL without the appended `/api/`; deployment subpaths are supported. Embedded credentials, query strings and fragments are forbidden. Timeouts are finite positive seconds; retries is a non-negative integer (defaults shown above). Scope is a nonempty array of nonblank exact category-name segments. No all-database scope syntax exists.
 
@@ -113,6 +115,7 @@ Use the server URL without the appended `/api/`; deployment subpaths are support
 .\tools\inventree-sync.exe sync
 .\tools\inventree-sync.exe inspect
 .\tools\inventree-sync.exe validate
+.\tools\inventree-sync.exe sync --verbose --no-color
 .\tools\inventree-sync.exe --help
 ```
 
@@ -120,21 +123,50 @@ Use the server URL without the appended `/api/`; deployment subpaths are support
 |---|---|---|
 | Default / `sync` | Retrieve, prepare, validate, generate, verify and publish | Replace configured SQLite on success |
 | `inspect` | Retrieve and validate source structure/scope, then summarize | No SQLite output; not complete export validation |
-| `validate` | Retrieve, prepare and exercise the full SQLite export in memory | No output file, directory or destination lock |
+| `validate` | Retrieve, prepare and exercise the full SQLite export in memory | No database file, output directory or destination lock |
 
-Validation checks the actual SQLite engine's schema/size limits, not only Python rows. Commands prompt once in Basic mode. Help needs no configuration or authentication.
+Validation checks the actual SQLite engine's schema/size limits, not only Python rows. Commands prompt once in Basic mode. Help needs no configuration or authentication. Only actual commands create a log.
+
+### Stages, progress and logs
+
+`sync` has seven numbered stages. Both `inspect` and `validate` start with the same three stages.
+
+1. Load and validate configuration.
+2. Request credentials and retrieve the category hierarchy. Access is reported only after the category response and scope resolution succeed.
+3. Retrieve scoped Parts with nested parameters. `inspect` stops here.
+4. Validate source identifiers, both model references and ordinary fields. Report exclusions and prepare tables from eligible Parts.
+5. Generate SQLite. Disk publication retains the writer's separate in-memory preflight before staging.
+6. Verify integrity, schema and every value. `validate` performs steps 5 and 6 in memory and stops here.
+7. Publish by atomic replacement. Report creation or replacement from the destination state under the lock. Show size only after publication. A later cleanup failure retains exit code 4 and identifies the completed publication.
+
+Headings and [INFO] use cyan, [OK] green, [SKIP] gray, [WARNING] yellow and [ERROR] red. Details use light gray. Errors go to stderr. Dependent steps are marked skipped. `--no-color`, NO_COLOR or redirected output suppress color. `--verbose` adds paths, server version headers, pagination and exception types.
+
+A throttled, single-line progress display measures accepted component pages, processed Parts, inserted rows and verified tables. With a validated count it shows the fraction, rate and estimated time when space permits. Without a count it shows accepted components and elapsed time. A terminal success message follows the corresponding checks. Retries never advance counters. Redirected output, CI and non-interactive runs use occasional plain updates. Timing uses a monotonic clock.
+
+Every command opens a unique UTF-8 log such as `tools/logs/inventree-sync_2026-12-18_15-42-10.log` beside the configuration, even on configuration failure. Exclusive creation adds a numeric suffix on collision. Records include timestamps, severity, application and available server versions, command, paths, server origin and auth mode, page counts, retries, stage durations, diagnostics, totals and exit code. ANSI codes, progress frames, credentials, request objects, response bodies and headers containing secrets stay out. Treat component diagnostics as internal data.
+
+Retention keeps the 20 newest completed logs by modification time. Only regular, single-link files with matching filenames and start and completion records qualify. Active or interrupted runs and unrelated files are left alone. File identity is rechecked before removal. Logging failures issue a warning and leave the database workflow in control of the exit code. The final summary gives the actual log path when available.
 
 ## InvenTree API and authentication
 
-The primary retrieval contract targets **InvenTree 1.5.6 / API schema 530**. It requires nested Part parameters/template metadata; it does not negotiate versions or probe alternative endpoints. Upstream definitions: [Part API](https://github.com/inventree/InvenTree/blob/1.5.6/src/backend/InvenTree/part/api.py), [Part serializers](https://github.com/inventree/InvenTree/blob/1.5.6/src/backend/InvenTree/part/serializers.py), [common serializers](https://github.com/inventree/InvenTree/blob/1.5.6/src/backend/InvenTree/common/serializers.py).
+The retrieval contract covers **InvenTree 1.5.6 / API 530** and **1.7.3 / API 570**. The [1.7.3 version](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/InvenTree/version.py) and [API revision](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/InvenTree/api_version.py) were checked against the tagged upstream source. The required response fields and filters remain compatible with the [1.5.6 Part API](https://github.com/inventree/InvenTree/blob/1.5.6/src/backend/InvenTree/part/api.py) and [serializer contract](https://github.com/inventree/InvenTree/blob/1.5.6/src/backend/InvenTree/common/serializers.py).
+
+| 1.7.3 source | Contract checked |
+|---|---|
+| [Routes](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/InvenTree/urls.py), [category and Part lists](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/part/api.py) and [serializers](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/part/serializers.py) | Category pk/name/parent, Part pk/IPN/category, category and cascade filtering |
+| [Parameter option](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/common/filters.py) and [serializers](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/common/serializers.py) | parameters=true includes actual parameters. template_detail is included by default with pk, name and units |
+| [REST settings](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/InvenTree/settings.py) and [authentication](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/users/authentication.py) | DRF limit/offset pagination, Token and Basic authentication, subject to server policy and MFA |
+| [Version middleware](https://github.com/inventree/InvenTree/blob/1.7.3/src/backend/InvenTree/InvenTree/middleware.py) | Read X-InvenTree-Version and X-InvenTree-API from existing responses when available |
+
+[API 570 fixtures](tests/fixtures/api570.json) exercise the relevant fields and pagination. This is source and fixture verification. No authenticated deployment check was performed. Run `inspect` and `validate` locally to confirm access, visibility and data quality. No version probe, negotiation or endpoint fallback is performed.
 
 ### Authentication and transport
 
 Default authentication prompts with `input()` and secure `getpass()`, then passes `HTTPBasicAuth` explicitly through retrieval to the client. Reject a blank username, an empty password, a username containing a colon, credentials outside Requests' Latin-1 encoding, EOF and unavailable secure input. Echoed-password fallback is forbidden.
 
-Credentials remain in runtime memory: no password arguments, TOML credentials, .env, Credential Manager, persisted tokens or credential logs. Python cannot guarantee immediate string erasure. Legacy token mode is explicit and never replaces Basic automatically.
+Credentials remain in runtime memory: no password arguments, TOML credentials, .env, Credential Manager, persisted tokens or credential logs. Python cannot guarantee immediate string erasure. To select Token authentication set `auth = "token"`. The CLI checks the named process variable (default `INVENTREE_API_TOKEN`) first. If absent, an interactive console can supply a hidden token using getpass. CI or redirected non-interactive execution without the variable fails with code 2. Blank or malformed tokens fail locally. Server rejection returns code 3. No mode switching occurs. For automation inject the secret into the job process only, as described in the [user guide](../README.md). Library callers can supply a runtime token or use the environment without prompting.
 
-Both HTTP and HTTPS work. Basic over HTTP is unencrypted; HTTPS retains normal certificate verification. Authenticated redirects are refused. The client disables implicit environment/netrc authentication and environment proxy/TLS overrides, clears cookies, closes responses and closes its session. Errors must not expose Authorization headers, credentials, response bodies or redirect secrets.
+Use HTTPS. Explicit HTTP sends credentials without encryption. The HTTPS adapter creates a [truststore.SSLContext](https://truststore.readthedocs.io/en/latest/) for the session with required certificate and hostname checks. Windows uses its native certificate store, including trusted enterprise roots distributed by Group Policy. No global SSL injection, private CA bundle, trust-store edits or insecure fallback occurs. A public or private CA must be trusted by the operating system. On verification failure check the configured hostname, validity dates, local clock, server chain and Windows trust policy. Diagnostics use nested exception types and certificate codes where available. Unknown causes remain generic. Authenticated redirects are refused. The client disables implicit environment/netrc authentication and environment proxy/TLS overrides, clears cookies, closes responses and closes its session. Errors must not expose Authorization headers, credentials, response bodies or redirect secrets.
 
 ### Requests, pagination and failures
 
@@ -156,13 +188,25 @@ Build shared indexes from nested data. Duplicate parameter PKs, duplicate templa
 
 Use textual `Parameter.data`, never data_numeric. Null and empty string become Python None; all other text, including whitespace-only text, remains intact. Numeric JSON parameter values are not silently stringified. PreparedDataset retains this source representation.
 
+Strict retrieval, including `inspect`, checks source identifiers during grouping. The export path collects independent `ValidationIssue` records during preparation. Ambiguous topology, malformed payloads, out-of-scope Parts and inconsistent indexes or template metadata stop processing immediately.
+
 The complete accessible category tree must have unique PKs, valid parents and no cycles. Resolve scope by exact full path. Determine leaves from the whole accessible tree. Every returned Part must have a known in-scope category, belong directly to a leaf and have a nonblank IPN. Server filtering does not replace these checks. Part PKs and case-insensitive IPNs must be globally unique. An export with no Parts fails.
 
 InvenTree applies category parameters and inheritance to concrete Parts. Consume their actual assignments; never reconstruct inheritance locally. Permissions can hide categories/children, and paginated reads are not a transactional server snapshot.
 
+### Component exclusions
+
+`sync` and `validate` check `Altium Symbol` and `Altium Footprint` independently for every Part. Skip the whole Part if either assignment is absent, null, empty, whitespace-only or malformed, or its library name does not resolve to an existing regular `.SchLib` or `.PcbLib` file. Never guess a name, insert placeholders or export an incomplete pair. `inspect` stops at source checks without resolving models.
+
+Only these model issues are recoverable. Check global IPNs, parameter ownership, template metadata and ordinary values on the entire source. Ambiguous assignments, library inspection errors such as access denied, unrepresentable relative paths, conflicting exported models and schema conflicts remain fatal. Retrieval, SQLite verification and publication safeguards apply even when other Parts were skipped.
+
+Stage 4 groups warnings by cause. Count a skipped Part once by PK and each independent model issue once. Count a skipped category only when it had source Parts and all were excluded. Initially empty leaves do not count. Each model issue and each skipped category adds one warning, in addition to unrelated warnings. The log identifies the Part PK, IPN, full category path, parameter, supplied value, reason and expected file when known. Category records include the name, full path, source count and reason.
+
+`validate` reports exportable rows and tables, then verifies the eligible snapshot in memory. `sync` reports rows actually published. A successful sync with exclusions returns 0 and prints `[WARNING] Synchronization completed with warnings.` The new snapshot replaces the previous one in full. Skipped Parts, columns unique to them and tables with no eligible Parts disappear. If no Part qualifies anywhere, both commands fail with code 2 before SQLite generation and the existing database stays untouched.
+
 ## Category and schema processing
 
-Only populated exported leaves produce tables. Empty leaves need no schema discovery. Table names preserve exact leaf names without path prefixes, sanitization, renaming or truncation, and must fully match:
+Only leaves containing eligible Parts produce tables. The standalone `build_table_schemas(dataset)` describes the unfiltered source without a library layout. Export uses `prepare_tables(dataset, layout)` to select Parts before column discovery. Table names preserve exact leaf names without path prefixes, sanitization, renaming or truncation, and must fully match:
 
 ```regex
 [A-Za-z][A-Za-z0-9]*(?: [A-Za-z0-9]+)*
@@ -170,7 +214,7 @@ Only populated exported leaves produce tables. Empty leaves need no schema disco
 
 Names must be unique under casefold across exported branches. The SQLite sqlite_ prefix is reserved (underscores also fail the regex). There is no separate 64-character limit or reserved-word blacklist: a name such as Select is safely quoted. Engine limits still apply. Invalid names on non-exported empty categories do not create table-name errors.
 
-For each populated leaf, union templates referenced by its actual Part parameters. Validate all references **before** excluding these exact names:
+For each exported leaf, take the union of templates referenced by actual parameters on eligible Parts. Validate all references **before** excluding these exact names:
 
 ```text
 KiCad Symbol
@@ -192,7 +236,7 @@ Validate key/object PK agreement and each parameter's ownership/reference even f
 | Footprint Path | Footprint library path relative to DbLib |
 | InvenTree PK | Part.pk as canonical positive decimal text |
 
-Ordinary columns follow in ascending template PK order; tables use category PK order and rows Part PK order. A parameter present on any Part contributes a column; Parts without it get None.
+Ordinary columns follow in ascending template PK order; tables use category PK order and rows Part PK order. An ordinary parameter on any eligible Part contributes a column. Other rows without it get None.
 
 Ordinary names retain template spelling and allow Unicode/punctuation. Reject empty names, leading whitespace, control characters U+0000–001F/U+007F–009F and case-insensitive collisions with other columns or technical names. Do not trim trailing whitespace or rename invalid fields. No fixed 64-character limit applies. An ordinary InvenTree PK parameter is a conflict, not an alternative source.
 
@@ -229,7 +273,7 @@ Errors include Part PK/IPN, category, template PK/name, source value and units. 
 
 ## Altium model references
 
-Every Part requires actual, unambiguous, nonblank assignments:
+Every exported Part requires two unambiguous, nonblank assignments. For example, a resistor can use the following pair.
 
 ```text
 Altium Symbol = Passives:Resistor
@@ -238,7 +282,7 @@ Altium Footprint = Resistors:RES_0603_H0.55
 
 `parse_model_ref(value, kind)` requires exactly one colon between library basename and model. Exact-case .SchLib/.PcbLib extensions are optional on the library portion. Paths, wrong extensions, whitespace/case repair and missing-library inference are rejected. Exact grammars are in the [library convention](../../docs/library-convention.md#accepted-reference-syntax). Package is neither a footprint reference nor a lookup key for automatic mapping.
 
-LibraryLayout requires absolute native Paths for DbLib, symbols and footprints, resolved by the caller. Resolve the file under the configured library directory and require is_file(), caching each library check per preparation. Emit Windows-backslash paths relative to the **DbLib parent directory**. Standard examples: `..\symbols\Passives.SchLib` and `..\footprints\Resistors.PcbLib`. Different drives/shares that cannot be expressed relatively fail; no absolute fallback exists.
+LibraryLayout requires absolute native Paths for DbLib, symbols and footprints, resolved by the caller. Resolve the file under the configured library directory and verify a regular file with `stat()`, caching each library check per preparation. Emit Windows-backslash paths relative to the **DbLib parent directory**. Standard examples: `..\symbols\Passives.SchLib` and `..\footprints\Resistors.PcbLib`. Different drives/shares that cannot be expressed relatively fail; no absolute fallback exists.
 
 Within each model kind, exported model names must be unique case-insensitively across different libraries. Reusing the same model from the same library is valid. Symbol and footprint namespaces are separate. Validation checks references/file existence only, not binary library contents, internal model presence, pins or 3D assets.
 
@@ -271,7 +315,7 @@ Never checkpoint, repair or remove external journals. A sidecar blocks with code
 ### Recovery procedure
 
 - Configuration/data errors: correct the source or setting, then retry; do not patch the generated database to hide errors.
-- API/auth/network errors: restore access and retry. Sync reports an existing snapshot unchanged and available offline while retaining its failure code.
+- API/auth/network errors: restore access and retry. Before publication the CLI can report a preserved offline file when the destination is readable, has a SQLite header with rollback journal format and page-aligned size, and no sidecars are detected. This is a presence check, separate from the writer’s full verification.
 - External locks/journals: close consumers normally and allow their recovery to finish; do not remove their files.
 - Abandoned sync lock: verify the recorded owner is stopped and no synchronization to this destination is running; PID reuse is possible. Only then may an operator remove that stale lock and positively identified abandoned staging artifacts. Age alone is insufficient. Never delete the published database or its external journals. Retry to build a new snapshot.
 
@@ -279,7 +323,7 @@ Never checkpoint, repair or remove external journals. A sidecar blocks with code
 
 [database/components.sqlite](../../database/components.sqlite) is an intentional tracked, verified offline snapshot, potentially older than InvenTree. A successful export removes obsolete rows/columns/tables and overwrites manual edits. There is no reverse synchronization.
 
-Before tracking an update, verify integrity, expected schema/content and absence of journal dependencies. Do not fabricate sample data when production is unavailable. Other databases, stages, sidecars, locks and local configuration remain ignored. Runtime/build/CI never commit or push.
+Before tracking an update, verify integrity, expected schema/content and absence of journal dependencies. Do not fabricate sample data when production is unavailable. Other databases, stages, sidecars, locks and runtime logs remain ignored. Runtime/build/CI never commit or push.
 
 ## Altium integration
 
@@ -315,7 +359,7 @@ If execution policy blocks scripts, use a process-only invocation:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\inventree-sync\build.ps1
 ```
 
-The script resolves paths from PSScriptRoot; -Python selects the interpreter for initial environment creation. It uses the single ignored .venv, checks Python 3.11+, installs test/build extras and runs the full suite. It builds a unique onefile/console PyInstaller candidate from src/run.py under build/, then runs real executable smoke tests before atomically replacing tools/inventree-sync.exe. Failures preserve the old executable. Clean only owned candidates; no launcher, permanent distribution directory or archive is produced.
+The script resolves paths from PSScriptRoot; -Python selects the interpreter for initial environment creation. It uses the single ignored .venv, checks Python 3.11+, installs test/build extras and runs the full suite. It includes the native truststore Windows backend explicitly and builds a unique onefile/console PyInstaller candidate from src/run.py under build/, then runs real executable smoke tests before atomically replacing tools/inventree-sync.exe. Failures preserve the old executable. Clean only owned candidates; no launcher, permanent distribution directory or archive is produced.
 
 Frozen execution needs no Python installation. Console ownership detection keeps Explorer-owned interactive consoles open for Enter on success/help/errors, preserving exit codes. Account for the PyInstaller parent/child pair. Existing terminals, redirected streams and CI never pause; uncertain detection must not block automation.
 
@@ -323,17 +367,17 @@ The [Windows workflow](../../.github/workflows/inventree-sync-windows.yml) uses 
 
 ## Testing
 
-Ordinary tests use anonymized fixtures/mocks without production credentials, a live server, ODBC or Altium. They cover HTTP/auth/pagination/retries, nested metadata/scope, mixed schemas/exclusions, model references/paths, text/units, direct writer validation, lock/sidecar failures, previous snapshot preservation, configuration, CLI, console and build policies.
+Ordinary tests use anonymized fixtures and mocks without production credentials, live InvenTree, ODBC or Altium. Local TLS tests use a temporary private CA trusted only within a test context, plus untrusted and mismatched certificates. No Windows root is installed. They cover HTTP/auth/pagination/retries, nested metadata/scope, mixed schemas/exclusions, model references/paths, text/units, direct writer validation, lock/sidecar failures, previous snapshot preservation, configuration, CLI, console and build policies.
 
-Real executable tests are opt-in outside builds with `--sync-executable <absolute-exe-path>`; see [tests/conftest.py](tests/conftest.py). They use disposable layouts/unrelated cwd, missing/invalid config, help/errors and terminal/Explorer console scenarios. Never use production credentials or modify tracked outputs. Report platform prerequisite skips. Native ODBC integration belongs to the [setup-odbc suite](../setup-odbc/README.md#verification).
+Real executable tests are opt-in outside builds with `--sync-executable <absolute-exe-path>`; see [tests/conftest.py](tests/conftest.py). They use disposable layouts/unrelated cwd, missing/invalid config, help/errors, loopback TLS rejection, real secure input, logs, console colors, progress and terminal/Explorer scenarios. Never use production credentials or modify tracked outputs. Report platform prerequisite skips. Native ODBC integration belongs to the [setup-odbc suite](../setup-odbc/README.md#verification).
 
 ## Error handling and exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Command completed successfully |
+| 0 | Success, including a verified export with component exclusions |
 | 1 | Unexpected internal/runtime failure |
-| 2 | Configuration, input or source/export validation error |
+| 2 | Configuration, input or source/export validation error, including no eligible Parts |
 | 3 | API, authentication, authorization or transport failure |
 | 4 | Database, filesystem, lock, verification or publication failure |
 
@@ -342,5 +386,3 @@ Expected failures are concise and contextual, with Part PK/IPN, category PK/path
 ## Limitations
 
 The application supports the documented response contract, not arbitrary API schemas or automatic fallbacks. It cannot see permission-hidden children or guarantee transactional consistency across server requests. It validates exported references, not library binary contents, pin compatibility, geometry or electrical interchangeability. Unit formatting is limited scalar suffix handling. Category/IPN engineering conventions are human-maintained, not runtime data generators. SQLite tests do not establish installed-driver or Altium compatibility.
-
-Known diagnostic discrepancy: the error for an unsupported `[inventree]` setting still says credentials must use environment variables. That wording describes legacy token mode, not the current interactive Basic contract. A future code fix should correct the message; it does not justify storing Basic credentials in the environment.

@@ -1,9 +1,4 @@
-"""InvenTree 1.5.6 / API schema 530 adapter (no legacy field-name guessing).
-
-Source contracts: InvenTree common/serializers.py ParameterSerializer and
-part/serializers.py PartSerializer and common/filters.py enable_parameters_filter,
-upstream tag 1.5.6 reviewed 2026-11-11. Live-server compatibility remains unverified.
-"""
+"""InvenTree 1.5.6 / API 530 and 1.7.3 / API 570 nested response contract."""
 
 from typing import Literal, overload
 
@@ -121,7 +116,7 @@ def part_with_parameters(raw: object) -> PartWithParameters:
                 _required(nested, "template_detail", parameter_context),
                 f"{parameter_context} template_detail",
             )
-            # Required in the primary 1.5.6 contract, even for unitless templates.
+            # Required in the nested contract, even for unitless templates.
             _text(detail, "units", detail_context)
             template = parameter_template(detail)
             if template.pk != value.template_pk:

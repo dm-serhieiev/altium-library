@@ -213,7 +213,7 @@ def test_reopen_is_read_only_and_after_writer_closed(prepared, tmp_path, monkeyp
     original = writer._verify_database
     observed = []
 
-    def verify(snapshot, staging):
+    def verify(snapshot, staging, events=None):
         # Renaming the file on Windows requires the writer's handle to be closed.
         renamed = staging.with_suffix(".probe")
         staging.rename(renamed)
@@ -241,7 +241,7 @@ def test_verification_detects_corruption_before_publication(prepared, tmp_path, 
     before = destination.read_bytes()
     original = writer._write_staging
 
-    def corrupt(snapshot, staging):
+    def corrupt(snapshot, staging, events=None):
         original(snapshot, staging)
         if corruption == "integrity":
             staging.write_bytes(b"not a SQLite database")
@@ -294,7 +294,7 @@ def test_nested_writer_cannot_acquire_destination_lock(prepared, tmp_path, monke
     destination = tmp_path / "output" / "components.sqlite"
     original = writer._write_staging
 
-    def nested(snapshot, staging):
+    def nested(snapshot, staging, events=None):
         with pytest.raises(writer.DatabaseError, match="lock exists"):
             writer.write_sqlite_database(snapshot, destination)
         original(snapshot, staging)
@@ -411,7 +411,7 @@ def test_final_sidecar_check_runs_under_lock_after_verification(prepared, tmp_pa
     sidecar = Path(str(destination) + "-journal")
     verify = writer._verify_database
 
-    def external_journal_appears(snapshot, staging):
+    def external_journal_appears(snapshot, staging, events=None):
         verify(snapshot, staging)
         assert Path(str(destination) + ".sync.lock").is_file()
         sidecar.write_bytes(b"appeared during staging verification")

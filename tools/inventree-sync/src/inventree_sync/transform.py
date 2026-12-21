@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import stat
 from types import MappingProxyType
-from typing import Callable, Mapping
+from typing import Callable, Container, Mapping
 
 from .models import (
     ExcludedCategory, Exclusions, ModelKind, ModelRef, Parameter, ParameterTemplate,
@@ -28,24 +28,26 @@ _UNIT_BASES.update({"ohm": "ohm", "Ω": "ohm", "Ω": "ohm"})
 _MAGNITUDE = re.compile(r"\s*[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
-def _unit_base(suffix: str) -> str | None:
-    if suffix in _UNIT_BASES:
-        return _UNIT_BASES[suffix]
+def _prefixed_unit(suffix: str, bases: Container[str]) -> tuple[str, str] | None:
     for prefix in _SI_PREFIXES:
-        remainder = suffix[len(prefix):].lstrip()
-        if suffix.startswith(prefix) and remainder in _UNIT_BASES:
-            return _UNIT_BASES[remainder]
+        if suffix.startswith(prefix):
+            unit = suffix[len(prefix):].lstrip()
+            if unit in bases:
+                return prefix, unit
     return None
 
 
-def format_parameter_value(data: str | None, units: str | None) -> str | None:
-    """Append metadata units to scalar text without numeric conversion.
+def _split_recognized_unit(suffix: str) -> tuple[str, str]:
+    if suffix in _UNIT_BASES:
+        return "", suffix
+    return _prefixed_unit(suffix, _UNIT_BASES) or ("", suffix)
 
-    Recognize signed decimal/scientific magnitudes, optional SI prefixes and
-    a small set of case-sensitive unit suffixes (including ohm/Ω/Ω aliases).
-    Exact custom units also work. Unknown suffixes and non-scalar expressions
-    with units are ambiguous and fail; this is not a general unit parser.
-    Whitespace-only optional values retain the existing verbatim policy.
+
+def format_parameter_value(data: str | None, units: str | None) -> str | None:
+    """Join scalar text and compatible units without numeric conversion.
+
+    Retain the magnitude, prefix, unit spelling and spaces inside custom
+    units. Unitless text and whitespace-only optional values stay verbatim.
     """
     if data is None or data == "":
         return None
@@ -57,20 +59,25 @@ def format_parameter_value(data: str | None, units: str | None) -> str | None:
     if magnitude is None:
         raise ExportValidationError("ambiguous value: expected a scalar magnitude with an optional unit suffix")
     suffix = data[magnitude.end():].strip()
-    expected = _unit_base(units)
-    actual = _unit_base(suffix)
+    prefix, unit = _split_recognized_unit(suffix)
+    metadata_prefix, metadata_unit = _split_recognized_unit(units)
+    expected = _UNIT_BASES.get(metadata_unit)
+    actual = _UNIT_BASES.get(unit)
+
     if suffix == units or (expected is not None and actual == expected):
-        return data
-    if suffix == "m":
+        compact = prefix + unit
+    elif suffix == "m":
         raise ExportValidationError("ambiguous suffix 'm': milli prefix or metre unit")
-    if not suffix or suffix in _SI_PREFIXES:
-        return f"{data} {units}"
-    # Permit an SI prefix before an exact custom metadata unit, e.g. krpm.
-    if any(suffix.startswith(prefix) and suffix[len(prefix):].lstrip() == units for prefix in _SI_PREFIXES):
-        return data
-    if actual is not None:
+    elif not suffix or suffix in _SI_PREFIXES:
+        compact = suffix + metadata_prefix + metadata_unit
+    elif custom := _prefixed_unit(suffix, (units,)):
+        compact = "".join(custom)
+    elif actual is not None:
         raise ExportValidationError(f"conflicting physical unit suffix {suffix!r}")
-    raise ExportValidationError(f"ambiguous or unsupported unit suffix {suffix!r}")
+    else:
+        raise ExportValidationError(f"ambiguous or unsupported unit suffix {suffix!r}")
+    trailing = data[len(data.rstrip()):]
+    return magnitude.group() + compact + trailing
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,30 +99,36 @@ class LibraryLayout:
                 raise ExportValidationError(f"LibraryLayout.{name}={value!r}: expected an absolute native Path; resolve it against an explicit base directory")
 
 
+_REFERENCE_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_WINDOWS_FILENAME_INVALID = frozenset('<>:"/\\|?*')
+_WINDOWS_DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.IGNORECASE)
+
+
 def parse_model_ref(value: str, kind: ModelKind) -> ModelRef:
-    """Parse a library basename and model; never trim or repair source names."""
+    """Parse a Windows library basename and retain the model identifier exactly."""
     if kind not in ("symbol", "footprint"):
         raise ModelReferenceError(f"Unsupported model kind {kind!r}; expected symbol or footprint")
     context = f"invalid {kind} reference {value!r}"
     if not isinstance(value, str) or value.count(":") != 1:
         raise ModelReferenceError(f"{context}: expected '<library>:<model>' with exactly one colon")
     library, model = value.split(":")
+    if _REFERENCE_CONTROLS.search(value):
+        raise ModelReferenceError(f"{context}: control characters or invalid Unicode")
+    if not model.strip():
+        raise ModelReferenceError(f"{context}: model name is empty")
+    if _WINDOWS_FILENAME_INVALID.intersection(library):
+        raise ModelReferenceError(f"{context}: library must be a Windows file basename without a path")
+
     extension = ".SchLib" if kind == "symbol" else ".PcbLib"
     if "." in library:
         if not library.endswith(extension):
             raise ModelReferenceError(f"{context}: expected library extension {extension}")
         library = library[:-len(extension)]
-    if re.fullmatch(r"[A-Z][A-Za-z0-9]*(?:_[A-Z][A-Za-z0-9]*)*", library) is None:
-        raise ModelReferenceError(f"{context}: expected a PascalCase library basename with optional underscore qualifiers, not a path")
-    if kind == "symbol":
-        valid = re.fullmatch(r"[A-Z][A-Za-z0-9]*(?:_[A-Z0-9][A-Za-z0-9]*)*", model)
-        if not valid or model in {"R", "C", "L"}:
-            raise ModelReferenceError(f"{context}: expected a descriptive symbol name with uppercase word initials and underscore separators")
-    else:
-        # Covers passive, IC, connector and manufacturer families; no family list.
-        valid = re.fullmatch(r"[A-Z][A-Z0-9]*(?:[_.-][A-Z0-9]+)*", model)
-        if not valid:
-            raise ModelReferenceError(f"{context}: expected an uppercase structured footprint name with underscore fields and decimal periods")
+    if not library.strip() or library in {".", ".."}:
+        raise ModelReferenceError(f"{context}: library must have a nonempty file basename")
+    # Windows reserves device names even when followed by spaces and an extension.
+    if _WINDOWS_DEVICE_NAME.fullmatch(library.partition(".")[0].rstrip(" ")):
+        raise ModelReferenceError(f"{context}: library uses a reserved Windows device name")
     return ModelRef(kind, library + extension, model)
 
 

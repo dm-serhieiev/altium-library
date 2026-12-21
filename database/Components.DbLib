@@ -38,6 +38,24 @@ UserWhereText=
 BrowserOrder_Sorting=
 BrowserOrder_Grouping=
 BrowserOrder_Visible=IPN0=194|Library Ref0=132|Library Path0=230|Footprint Ref0=151|Footprint Path0=250|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Resistance0=130|Tolerance0=125|Power Rating0=154
+[Table3]
+SchemaName=
+TableName=Schottky Diodes
+Enabled=True
+UserWhere=0
+UserWhereText=
+BrowserOrder_Sorting=
+BrowserOrder_Grouping=
+BrowserOrder_Visible=IPN0=147|Library Ref0=141|Library Path0=219|Footprint Ref0=151|Footprint Path0=234|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Reverse Voltage0=177|Forward Current0=180|Forward Voltage0=181
+[Table4]
+SchemaName=
+TableName=Signal Diodes
+Enabled=True
+UserWhere=0
+UserWhereText=
+BrowserOrder_Sorting=
+BrowserOrder_Grouping=
+BrowserOrder_Visible=IPN0=153|Library Ref0=132|Library Path0=219|Footprint Ref0=151|Footprint Path0=234|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Reverse Voltage0=177|Forward Current0=180|Forward Voltage0=181|Reverse Recovery Time0=234
 [FieldMap1]
 Options=FieldName=Ceramic Capacitors.IPN|TableNameOnly=Ceramic Capacitors|FieldNameOnly=IPN|FieldType=0|ParameterName=IPN|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
 [FieldMap2]
@@ -58,3 +76,23 @@ Options=FieldName=Fixed Resistors.Library Path|TableNameOnly=Fixed Resistors|Fie
 Options=FieldName=Fixed Resistors.Footprint Ref|TableNameOnly=Fixed Resistors|FieldNameOnly=Footprint Ref|FieldType=1|ParameterName=[Footprint Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
 [FieldMap10]
 Options=FieldName=Fixed Resistors.Footprint Path|TableNameOnly=Fixed Resistors|FieldNameOnly=Footprint Path|FieldType=1|ParameterName=[Footprint Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap11]
+Options=FieldName=Schottky Diodes.IPN|TableNameOnly=Schottky Diodes|FieldNameOnly=IPN|FieldType=0|ParameterName=IPN|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap12]
+Options=FieldName=Schottky Diodes.Library Ref|TableNameOnly=Schottky Diodes|FieldNameOnly=Library Ref|FieldType=1|ParameterName=[Library Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap13]
+Options=FieldName=Schottky Diodes.Library Path|TableNameOnly=Schottky Diodes|FieldNameOnly=Library Path|FieldType=1|ParameterName=[Library Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap14]
+Options=FieldName=Schottky Diodes.Footprint Ref|TableNameOnly=Schottky Diodes|FieldNameOnly=Footprint Ref|FieldType=1|ParameterName=[Footprint Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap15]
+Options=FieldName=Schottky Diodes.Footprint Path|TableNameOnly=Schottky Diodes|FieldNameOnly=Footprint Path|FieldType=1|ParameterName=[Footprint Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap16]
+Options=FieldName=Signal Diodes.IPN|TableNameOnly=Signal Diodes|FieldNameOnly=IPN|FieldType=0|ParameterName=IPN|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap17]
+Options=FieldName=Signal Diodes.Library Ref|TableNameOnly=Signal Diodes|FieldNameOnly=Library Ref|FieldType=1|ParameterName=[Library Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap18]
+Options=FieldName=Signal Diodes.Library Path|TableNameOnly=Signal Diodes|FieldNameOnly=Library Path|FieldType=1|ParameterName=[Library Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap19]
+Options=FieldName=Signal Diodes.Footprint Ref|TableNameOnly=Signal Diodes|FieldNameOnly=Footprint Ref|FieldType=1|ParameterName=[Footprint Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap20]
+Options=FieldName=Signal Diodes.Footprint Path|TableNameOnly=Signal Diodes|FieldNameOnly=Footprint Path|FieldType=1|ParameterName=[Footprint Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0

@@ -37,7 +37,7 @@ def test_complete_database_round_trip(prepared, tmp_path):
         assert [r[3] for r in info] == [1] * 6 + [0] * 3
         assert [r[5] for r in info] == [1] + [0] * 8
         assert connection.execute('SELECT "Package", typeof("Package"), "Power Rating" FROM "Resistors" ORDER BY "IPN"').fetchall() == [
-            ("0603", "text", None), (None, "null", "0.125 W"),
+            ("0603", "text", None), (None, "null", "0.125W"),
         ]
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute('INSERT INTO "Resistors" SELECT lower("IPN"), "Library Ref", "Library Path", "Footprint Ref", "Footprint Path", "InvenTree PK", "Value", "Package", "Power Rating" FROM "Resistors" LIMIT 1')

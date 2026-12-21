@@ -57,11 +57,11 @@ Keep the six technical columns in order: IPN, Library Ref, Library Path, Footpri
 
 ### Text and transformation
 
-Preserve original text in PreparedDataset. In PreparedTables, format ordinary values only with Parameter.data and ParameterTemplate.units, never data_numeric. Follow the [scalar/suffix rules](tools/inventree-sync/README.md#text-and-units) exactly: append missing units with one space, retain compatible existing suffixes including ohm/Ω/Ω, and reject conflicting/ambiguous values contextually. Do not format technical fields or excluded CAD parameters. Missing/empty values become None; whitespace-only optional values remain verbatim.
+Preserve original text in PreparedDataset. In PreparedTables, format ordinary values only with Parameter.data and ParameterTemplate.units, never data_numeric. Follow the [scalar/suffix rules](tools/inventree-sync/README.md#text-and-units). Join scalar magnitudes, SI prefixes and units without separating spaces. Preserve compatible suffix spellings including ohm/Ω/Ω and spaces within custom compound units. Reject conflicting or ambiguous values with context. Do not format technical fields or excluded CAD parameters. Missing/empty values become None; whitespace-only optional values remain verbatim.
 
 Keep strings such as 0603, 1%, 1E3 and =example textual. Do not emit placeholder strings None/NaN/NULL. Never return partial tables after validation failure.
 
-Parse Altium Symbol/Footprint using the exact [reference grammar](docs/library-convention.md#accepted-reference-syntax); no trimming, library inference or Package fallback. Check configured library files and relative paths from DbLib. Do not claim binary model/pin/3D inspection. Do not synthesize Comment from Value; symbol Comment uses =Value. Explicit ordinary Comment parameters export normally.
+Parse Altium Symbol/Footprint using the [technical reference syntax](docs/library-convention.md#accepted-reference-syntax). Preserve the library and model names exactly and use only explicit assignments. Treat naming conventions as engineering recommendations. Check configured library files and relative paths from DbLib. Do not claim binary model/pin/3D inspection. Do not synthesize Comment from Value; symbol Comment uses =Value. Explicit ordinary Comment parameters export normally.
 
 ### SQLite integrity and publication
 

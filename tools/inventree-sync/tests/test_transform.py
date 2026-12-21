@@ -23,6 +23,24 @@ from inventree_sync.validate import ComponentErrors, ExportValidationError, Mode
     ("Resistors:RES_AXIAL_DIN0207_P10.16", "footprint", "Resistors.PcbLib", "RES_AXIAL_DIN0207_P10.16"),
     ("Connectors_Molex:MOLEX_43045_0812", "footprint", "Connectors_Molex.PcbLib", "MOLEX_43045_0812"),
     ("Connectors_JST:JST_B4B_PH_K", "footprint", "Connectors_JST.PcbLib", "JST_B4B_PH_K"),
+    ("Diodes:MiniMELF", "footprint", "Diodes.PcbLib", "MiniMELF"),
+    ("Diodes:MicroMELF", "footprint", "Diodes.PcbLib", "MicroMELF"),
+    ("Diodes:MELF", "footprint", "Diodes.PcbLib", "MELF"),
+    ("Diodes:SOD-123", "footprint", "Diodes.PcbLib", "SOD-123"),
+    ("Resistors:RES-0603", "footprint", "Resistors.PcbLib", "RES-0603"),
+    ("Capacitors:CAP-0603_H0.50", "footprint", "Capacitors.PcbLib", "CAP-0603_H0.50"),
+    ("Transistors:SOT-23-3", "footprint", "Transistors.PcbLib", "SOT-23-3"),
+    ("IC:SOIC-8_3.9x4.9_P1.27", "footprint", "IC.PcbLib", "SOIC-8_3.9x4.9_P1.27"),
+    ("Diodes.PcbLib:MiniMELF", "footprint", "Diodes.PcbLib", "MiniMELF"),
+    ("diode-models:MiniMELF", "footprint", "diode-models.PcbLib", "MiniMELF"),
+    ("passives:R", "symbol", "passives.SchLib", "R"),
+    ("Passive-Parts:C", "symbol", "Passive-Parts.SchLib", "C"),
+    ("Passive Parts:L", "symbol", "Passive Parts.SchLib", "L"),
+    ("Passives:resistor", "symbol", "Passives.SchLib", "resistor"),
+    ("passives.v2.SchLib:Resistor (dual)", "symbol", "passives.v2.SchLib", "Resistor (dual)"),
+    ("2D моделі:Резистор", "symbol", "2D моделі.SchLib", "Резистор"),
+    ("  Library : part  ", "symbol", "  Library .SchLib", " part  "),
+    ("Resistors:res/0603", "footprint", "Resistors.PcbLib", "res/0603"),
 ])
 def test_model_references(value, kind, filename, model):
     assert parse_model_ref(value, kind) == ModelRef(kind, filename, model)
@@ -34,18 +52,19 @@ def test_model_references(value, kind, filename, model):
     ("../Passives:Resistor", "symbol"), (r"..\Passives:Resistor", "symbol"),
     ("/Passives:Resistor", "symbol"), ("Dir/Passives:Resistor", "symbol"),
     ("Passives.PcbLib:Resistor", "symbol"), ("Resistors.SchLib:RES_0603_H0.55", "footprint"),
-    ("Passives.schlib:Resistor", "symbol"), ("Passives.Other.SchLib:Resistor", "symbol"),
-    (" Passives:Resistor", "symbol"), ("Passives :Resistor", "symbol"),
-    ("Passives: Resistor", "symbol"), ("Passives:Resistor ", "symbol"),
+    ("Passives.schlib:Resistor", "symbol"), ("Diodes.txt:MiniMELF", "footprint"),
+    ("Diodes.PcbLib :MiniMELF", "footprint"), (".PcbLib:MiniMELF", "footprint"),
+    ("...PcbLib:MiniMELF", "footprint"), ("  :MiniMELF", "footprint"),
+    ("Diodes:   ", "footprint"), (".:MiniMELF", "footprint"), ("..:MiniMELF", "footprint"),
+    (r"\\server\share\Diodes:MiniMELF", "footprint"),
+    (r"\Diodes:MiniMELF", "footprint"), (r"C:Diodes:MiniMELF", "footprint"),
+    ("bad|file:MiniMELF", "footprint"), ("bad<file>:MiniMELF", "footprint"),
+    ('bad"file:MiniMELF', "footprint"), ("bad*file:MiniMELF", "footprint"),
+    ("bad?file:MiniMELF", "footprint"), ("Diodes\t:MiniMELF", "footprint"),
+    ("NUL:MiniMELF", "footprint"), ("com1.PcbLib:MiniMELF", "footprint"),
+    ("LPT² .PcbLib:MiniMELF", "footprint"), ("AUX.extra.PcbLib:MiniMELF", "footprint"),
     ("Passives:Resistor\n", "symbol"), ("Passives:Resistor\x00", "symbol"),
-    ("passives:Resistor", "symbol"), ("Passive-Parts:Resistor", "symbol"),
-    ("Passive Parts:Resistor", "symbol"), ("Passives:resistor", "symbol"),
-    ("Passives:Resistor_array", "symbol"), ("Passives:Resistor__Array", "symbol"),
-    ("Passives:R", "symbol"), ("Passives:C", "symbol"), ("Passives:L", "symbol"),
-    ("Passives:Резистор", "symbol"), ("Resistors:res_0603", "footprint"),
-    ("QFN:QFN_32_5x5_P0.5", "footprint"), ("Resistors:RES__0603", "footprint"),
-    ("Resistors:RES_0603_", "footprint"), ("Resistors:RES_0603_H0..55", "footprint"),
-    ("Resistors:RES/0603", "footprint"), ("Resistors:../RES_0603", "footprint"),
+    ("Passives:Resistor\x85", "symbol"),
     (None, "symbol"), ("", "footprint"), (" ", "symbol"), ("Passives:Resistor", "other"),
 ])
 def test_invalid_model_references_are_not_repaired(value, kind):
@@ -65,7 +84,7 @@ def test_complete_rows_and_source_values(export_dataset, library_layout):
         "Footprint Ref": "RES_0603_H0.55", "Footprint Path": r"..\footprints\Resistors.PcbLib",
         "InvenTree PK": "20", "Value": "10 kΩ", "Package": "0603", "Power Rating": None,
     }
-    assert second["Package"] is None and second["Power Rating"] == "0.125 W"
+    assert second["Package"] is None and second["Power Rating"] == "0.125W"
     assert second["Library Ref"] == "Resistor"
     assert second["Footprint Ref"] == "RES_0603_H0.55"
     assert not {"KiCad Symbol", "KiCad Footprint", "Altium Symbol", "Altium Footprint"} & set(first)
@@ -80,26 +99,27 @@ def test_source_text_preserved(export_dataset, library_layout, value):
 
 
 @pytest.mark.parametrize("data,units,expected", [
-    ("10k", "ohm", "10k ohm"),
-    ("4.7u", "F", "4.7u F"), ("100n", "F", "100n F"),
-    ("0.125", "W", "0.125 W"), ("3.3", "V", "3.3 V"),
-    ("10k ohm", "ohm", "10k ohm"), ("10kΩ", "ohm", "10kΩ"),
-    ("10 kΩ", "ohm", "10 kΩ"), ("10 kΩ", "ohm", "10 kΩ"),
-    ("10 kohm", "Ω", "10 kohm"), ("100nF", "F", "100nF"),
-    ("0.125 W", "W", "0.125 W"), ("1%", "%", "1%"),
-    ("0603", "", "0603"), ("SMD", None, "SMD"),
-    (None, "ohm", None), ("", "ohm", None),
-    (" \t ", "ohm", " \t "), (" \t ", "", " \t "),
-    ("01.2500", "V", "01.2500 V"), ("1,25", "V", "1,25 V"),
-    ("1E3", "ohm", "1E3 ohm"), ("-1.20e-3", "A", "-1.20e-3 A"),
-    ("+.25", "W", "+.25 W"), ("4.7µ", "F", "4.7µ F"),
-    ("4.7μF", "F", "4.7μF"), ("10M", "ohm", "10M ohm"),
-    ("10mV", "V", "10mV"), ("10 V", "mV", "10 V"),
-    ("10 mm", "m", "10 mm"), ("10 m", "m", "10 m"),
-    ("25 °C", "°C", "25 °C"), ("1 kHz", "Hz", "1 kHz"),
-    ("10", "rpm", "10 rpm"), ("10 rpm", "rpm", "10 rpm"),
-    ("10krpm", "rpm", "10krpm"), ("10", "m/s", "10 m/s"),
-    ("10 m/s", "m/s", "10 m/s"), (" 10 kΩ  ", "ohm", " 10 kΩ  "),
+    ("10k", "ohm", "10kohm"), ("10k ohm", "ohm", "10kohm"),
+    ("10 kΩ", "ohm", "10kΩ"), ("10 kΩ", "ohm", "10kΩ"),
+    ("10 kohm", "Ω", "10kohm"), ("10kΩ", "ohm", "10kΩ"),
+    ("4.7k", "ohm", "4.7kohm"), ("10M", "ohm", "10Mohm"),
+    ("100n", "F", "100nF"), ("2.2u", "F", "2.2uF"), ("10u F", "F", "10uF"),
+    ("100nF", "F", "100nF"), ("4.7µ", "F", "4.7µF"), ("4.7μF", "F", "4.7μF"),
+    ("50", "V", "50V"), ("3.3 V", "V", "3.3V"), ("10mV", "V", "10mV"),
+    ("10 V", "mV", "10V"), ("10 mm", "m", "10mm"), ("10 m", "m", "10m"),
+    ("0.125", "W", "0.125W"), ("0.125 W", "W", "0.125W"), ("+.25", "W", "+.25W"),
+    ("1", "%", "1%"), ("1 %", "%", "1%"), ("1%", "%", "1%"),
+    ("2.2", "A", "2.2A"), ("125", "°C", "125°C"), ("25 °C", "°C", "25°C"),
+    ("1 kHz", "Hz", "1kHz"), ("1 da Hz", "Hz", "1daHz"),
+    ("01.2500", "V", "01.2500V"), ("1,25", "V", "1,25V"),
+    ("1E3", "ohm", "1E3ohm"), ("-1.20e-3", "A", "-1.20e-3A"),
+    (" 10 kΩ  ", "ohm", " 10kΩ  "), ("10 k  ", "ohm", "10kohm  "),
+    ("10\tk\u00a0Ω", "ohm", "10kΩ"),
+    ("5", "rpm", "5rpm"), ("10 rpm", "rpm", "10rpm"), ("10krpm", "rpm", "10krpm"),
+    ("10 k rpm", "rpm", "10krpm"), ("10", "m/s", "10m/s"), ("10 m/s", "m/s", "10m/s"),
+    ("2", "N m", "2N m"), ("2 N m", "N m", "2N m"), ("2 k N m", "N m", "2kN m"),
+    ("0603", "", "0603"), ("2u2", None, "2u2"), ("SMD", None, "SMD"),
+    (None, "ohm", None), ("", "ohm", None), (" \t ", "ohm", " \t "), (" \t ", "", " \t "),
 ])
 def test_unit_formatting(data, units, expected):
     assert format_parameter_value(data, units) == expected
@@ -119,8 +139,8 @@ def test_conflicting_or_ambiguous_units_are_not_repaired(data, units, reason):
 
 
 @pytest.mark.parametrize("data,units,expected", [
-    ("10k", "ohm", "10k ohm"), ("10kΩ", "ohm", "10kΩ"),
-    ("1,2500", "W", "1,2500 W"), ("100n", "F", "100n F"),
+    ("10k", "ohm", "10kohm"), ("10kΩ", "ohm", "10kΩ"),
+    ("1,2500", "W", "1,2500W"), ("100n", "F", "100nF"),
     (None, "V", None), ("", "V", None), (" \t ", "V", " \t "),
 ])
 def test_row_units_preserve_source_and_repeatability(export_dataset, library_layout, data, units, expected):
@@ -352,7 +372,7 @@ def test_identity_model_and_column_issues_are_combined(export_dataset, library_l
     parts[22] = Part(22, "BAD-MODELS", 2)
     parameters[22] = {
         10: Parameter(210, 22, 10, "Missing:Resistor"),
-        11: Parameter(211, 22, 11, "Wrong:lowercase"),
+        11: Parameter(211, 22, 11, "Wrong:lowercase:extra"),
     }
     dataset = replace(export_dataset, parts=parts, groups={2: tuple(parts.values())},
                       templates=templates, parameters=parameters)

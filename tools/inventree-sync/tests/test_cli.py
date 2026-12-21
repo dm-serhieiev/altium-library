@@ -11,8 +11,10 @@ import pytest
 import requests
 
 from inventree_sync.api import APIError
+from inventree_sync.categories import build_category_tree, group_parts
 from inventree_sync.cli import main
 from inventree_sync.config import load_config
+from inventree_sync.models import Category, Parameter, Part
 
 
 
@@ -85,6 +87,42 @@ def test_sync_publishes_real_sqlite_database(export_config, source_dataset, caps
     assert all(text in result.out for text in (
         "Synchronization completed successfully", str(destination), "1 database table prepared", "2 component records written", "Database integrity check passed", "New database created successfully",
     ))
+
+
+def test_sync_exports_mixed_case_footprint_and_compact_units(
+    export_config, source_dataset, export_dataset, library_layout, capsys,
+):
+    tree = build_category_tree([*export_dataset.tree.categories.values(), Category(5, "Diodes", 1)])
+    part = Part(22, "DIO-TEST", 5)
+    parts = {**export_dataset.parts, part.pk: part}
+    parameters = {
+        **export_dataset.parameters,
+        part.pk: {
+            10: Parameter(200, part.pk, 10, "Passives:D"),
+            11: Parameter(201, part.pk, 11, "Diodes:MiniMELF"),
+            35: Parameter(202, part.pk, 35, "0.50 W"),
+        },
+    }
+    source_dataset.return_value = replace(
+        export_dataset, tree=tree, scope_category_pks=tree.subtree(1), parts=parts,
+        parameters=parameters, groups=group_parts(parts.values(), tree, 1),
+    )
+    (library_layout.footprints_dir / "Diodes.PcbLib").touch()
+    assert main(["sync"]) == 0
+    result = capsys.readouterr()
+    assert "Synchronization completed successfully." in result.out
+    assert "Components excluded from export" not in result.out
+    assert result.err == ""
+    destination = load_config(export_config).sync.output
+    with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute(
+            'SELECT IPN, "Library Ref", "Footprint Ref", "Footprint Path", "Power Rating" FROM Diodes'
+        ).fetchall() == [("DIO-TEST", "D", "MiniMELF", r"..\footprints\Diodes.PcbLib", "0.50W")]
+        assert db.execute(
+            'SELECT "Value", "Power Rating" FROM Resistors WHERE "InvenTree PK" = ?',
+            ("21",),
+        ).fetchone() == ("1 kΩ", "0.125W")
+    assert source_dataset.return_value.parameters[part.pk][35].data == "0.50 W"
 
 
 @pytest.mark.parametrize("command", ["validate", "sync"])
@@ -486,9 +524,6 @@ def test_truncated_database_is_not_reported_as_available(export_config, source_d
 @pytest.fixture
 def exclusion_datasets(export_dataset, library_layout):
     """Three populated leaves plus one genuinely empty leaf, before and after edits."""
-    from inventree_sync.categories import build_category_tree, group_parts
-    from inventree_sync.models import Category, Part
-
     tree = build_category_tree([*export_dataset.tree.categories.values(), Category(5, "Switches", 1)])
     parts = dict(export_dataset.parts)
     original = dict(export_dataset.parameters)
@@ -508,7 +543,7 @@ def exclusion_datasets(export_dataset, library_layout):
     set_value(22, 10, "Missing:Resistor")
     set_value(22, 11, "Unknown:RES_0603_H0.55")
     del changed[23][10]
-    set_value(23, 11, "wrong:case")
+    set_value(23, 11, "wrong:case:extra")
     set_value(24, 10, "   ")
     # This valid footprint would conflict with Part 21 if skipped Parts entered the registry.
     (library_layout.footprints_dir / "Other.PcbLib").touch()
@@ -577,7 +612,7 @@ def test_exclusions_report_and_replace_only_eligible_data(
         with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
             assert db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall() == [("Resistors",)]
-            assert db.execute('SELECT "InvenTree PK", "Power Rating" FROM Resistors').fetchall() == [("21", "0.125 W")]
+            assert db.execute('SELECT "InvenTree PK", "Power Rating" FROM Resistors').fetchall() == [("21", "0.125W")]
             assert "Package" not in {row[1] for row in db.execute("PRAGMA table_info(Resistors)")}
 
 

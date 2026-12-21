@@ -196,7 +196,7 @@ InvenTree applies category parameters and inheritance to concrete Parts. Consume
 
 ### Component exclusions
 
-`sync` and `validate` check `Altium Symbol` and `Altium Footprint` independently for every Part. Skip the whole Part if either assignment is absent, null, empty, whitespace-only or malformed, or its library name does not resolve to an existing regular `.SchLib` or `.PcbLib` file. Never guess a name, insert placeholders or export an incomplete pair. `inspect` stops at source checks without resolving models.
+`sync` and `validate` check `Altium Symbol` and `Altium Footprint` independently for every Part. Skip the whole Part if either assignment is absent, null, empty, whitespace-only or malformed, or its library name does not resolve to an existing regular `.SchLib` or `.PcbLib` file. Naming style has no effect on eligibility when the reference is technically valid. Each exported row contains both assigned model references. `inspect` stops at source checks without resolving models.
 
 Only these model issues are recoverable. Check global IPNs, parameter ownership, template metadata and ordinary values on the entire source. Ambiguous assignments, library inspection errors such as access denied, unrepresentable relative paths, conflicting exported models and schema conflicts remain fatal. Retrieval, SQLite verification and publication safeguards apply even when other Parts were skipped.
 
@@ -254,16 +254,22 @@ Format only ordinary values using Parameter.data and ParameterTemplate.units. Do
 |---|---|---|
 | 0603 | empty | 0603 |
 | =example | empty | =example |
-| 10k | ohm | 10k ohm |
-| 10 kΩ | ohm | 10 kΩ |
-| 100n | F | 100n F |
+| 10k | ohm | 10kohm |
+| 10k ohm | ohm | 10kohm |
+| 10 kΩ | ohm | 10kΩ |
+| 100n | F | 100nF |
+| 10u F | F | 10uF |
+| 0.125 | W | 0.125W |
+| 1 % | % | 1% |
+| 125 | °C | 125°C |
+| 2 k N m | N m | 2kN m |
 | 10mV | V | 10mV |
 | 1% | % | 1% |
 | 1E3 | empty | 1E3 |
 | null or empty string | any | None |
 | whitespace only | any | unchanged whitespace |
 
-Without units, preserve nonempty text verbatim. With units, recognize a signed scalar decimal magnitude (dot/comma, optional scientific notation) and inspect its suffix without numeric conversion. Append one space and the exact metadata units when absent; retain compatible existing suffixes. Never rescale, normalize decimal/SI spelling or needlessly replace ohm/Ω/Ω.
+Without units, preserve nonempty text verbatim. With units, recognize a signed scalar decimal magnitude (dot/comma, optional scientific notation) and inspect its suffix without numeric conversion. Join the magnitude, any SI prefix and the unit without separating whitespace. Use the metadata unit when absent and preserve the spelling of compatible suffixes, including ohm/Ω/Ω. Keep decimal precision, prefix case, surrounding whitespace on scalar values and internal spaces in custom compound units such as N m.
 
 Recognized bases: V, A, F, H, W, Hz, s, m, g, K, °C, %, ohm, Ω, Ω. Prefixes: q r y z a f p n u µ μ m c d da h k M G T P E Z Y R Q. Exact custom units, optionally SI-prefixed, also work (rpm/krpm). This is suffix compatibility, not dimensional analysis/conversion.
 
@@ -280,11 +286,13 @@ Altium Symbol = Passives:Resistor
 Altium Footprint = Resistors:RES_0603_H0.55
 ```
 
-`parse_model_ref(value, kind)` requires exactly one colon between library basename and model. Exact-case .SchLib/.PcbLib extensions are optional on the library portion. Paths, wrong extensions, whitespace/case repair and missing-library inference are rejected. Exact grammars are in the [library convention](../../docs/library-convention.md#accepted-reference-syntax). Package is neither a footprint reference nor a lookup key for automatic mapping.
+`parse_model_ref(value, kind)` requires two nonblank portions separated by exactly one colon. The library portion must be a safe Windows file basename. It rejects directory separators, path components, reserved device names, invalid filename characters and control characters. An extensionless name without periods gets `.SchLib` or `.PcbLib` according to model type. When a period is present, use the exact extension for the model type.
+
+Model names are identifiers. Short names such as `R`, mixed-case names such as `MiniMELF`, and names with spaces or punctuation are supported. The parser rejects controls and preserves all accepted characters and their case. It takes the library only from the explicit assignment. See the [library convention](../../docs/library-convention.md#accepted-reference-syntax) for the syntax and engineering recommendations.
 
 LibraryLayout requires absolute native Paths for DbLib, symbols and footprints, resolved by the caller. Resolve the file under the configured library directory and verify a regular file with `stat()`, caching each library check per preparation. Emit Windows-backslash paths relative to the **DbLib parent directory**. Standard examples: `..\symbols\Passives.SchLib` and `..\footprints\Resistors.PcbLib`. Different drives/shares that cannot be expressed relatively fail; no absolute fallback exists.
 
-Within each model kind, exported model names must be unique case-insensitively across different libraries. Reusing the same model from the same library is valid. Symbol and footprint namespaces are separate. Validation checks references/file existence only, not binary library contents, internal model presence, pins or 3D assets.
+With the standard layout, `Diodes:MiniMELF` produces `MiniMELF` in `Footprint Ref` and `..\footprints\Diodes.PcbLib` in `Footprint Path`. Within each model kind, exported model names must be unique case-insensitively across different libraries. Reusing the same model from the same library is valid. Symbol and footprint namespaces are separate. Validation checks references/file existence only, not binary library contents, internal model presence, pins or 3D assets.
 
 ## SQLite database
 

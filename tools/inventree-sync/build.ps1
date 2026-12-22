@@ -25,7 +25,7 @@ if (-not $candidate.StartsWith($work + [IO.Path]::DirectorySeparatorChar, [Strin
 }
 New-Item -ItemType Directory -Path $candidate -Force | Out-Null
 try {
-    & $buildPython -m PyInstaller --onefile --console --hidden-import truststore._windows --noconfirm --name inventree-sync --distpath $candidate --workpath (Join-Path $candidate 'work') --specpath $candidate --paths (Join-Path $project 'src') (Join-Path $project 'src\run.py')
+    & $buildPython -m PyInstaller --onefile --console --hidden-import truststore._windows --hidden-import svgwrite --recursive-copy-metadata pyaltiumlib --noconfirm --name inventree-sync --distpath $candidate --workpath (Join-Path $candidate 'work') --specpath $candidate --paths (Join-Path $project 'src') (Join-Path $project 'src\run.py')
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed; published executable was preserved.' }
     $executable = Join-Path $candidate 'inventree-sync.exe'
     & $buildPython -m pytest (Join-Path $project 'tests\test_packaging.py') --sync-executable $executable -p no:cacheprovider

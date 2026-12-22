@@ -115,6 +115,7 @@ class Reporter:
         self.skipped: int | None = None
         self.skipped_categories = 0
         self.validation_issues = 0
+        self.exclusion_reasons: Counter[str] = Counter()
         self.log = RunLog(directory / "logs", command)
         print(f"Altium Library - InvenTree Synchronization\n{self.RULE}", flush=True)
 
@@ -257,9 +258,9 @@ class Reporter:
         self.validation_issues = len(excluded.issues)
         if not self.skipped:
             return
-        reasons = Counter(issue.kind for issue in excluded.issues)
+        self.exclusion_reasons = Counter(issue.kind for issue in excluded.issues)
         self.status("WARNING", f"Components excluded from export: {self.skipped}.",
-                    *(f"{reason}: {count}" for reason, count in reasons.items()), count=len(excluded.issues))
+                    *(f"{reason}: {count}" for reason, count in self.exclusion_reasons.items()), count=len(excluded.issues))
         for issue in excluded.issues:
             self._record("WARNING", f"Component excluded from export. {issue.kind} | {issue.describe()} "
                          f"| {issue.suggestion or 'Correct the source record.'}")
@@ -308,7 +309,7 @@ class Reporter:
                 stats = {"Retrieved components": self.retrieved, **stats}
                 if self.skipped is not None:
                     stats.update({"Skipped components": self.skipped, "Skipped categories": self.skipped_categories,
-                                  "Validation issues": self.validation_issues})
+                                  "Validation issues": self.validation_issues, **self.exclusion_reasons})
         for key, value in stats.items():
             self._record("INFO", f"{key}: {value}")
         self._record("INFO", f"Warnings: {self.warnings}. Errors: {self.errors}. Elapsed time: {elapsed:.3f} s.")

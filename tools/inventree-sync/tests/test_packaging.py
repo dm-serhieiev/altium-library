@@ -112,6 +112,7 @@ def test_frozen_secure_console_authentication_and_read_only_api(packaged_repo, t
       for outcome, code in (("success", 0), ("error", 3))),
     ("prompt", "success", 0),
     ("owned", "warnings", 0),
+    ("owned", "corrupt", 2),
 ])
 def test_real_console_pause_and_exit_codes(packaged_repo, tmp_path, mode, outcome, code):
     _, tool = packaged_repo
@@ -137,12 +138,20 @@ def test_real_console_pause_and_exit_codes(packaged_repo, tmp_path, mode, outcom
 
         assert report["yellow"], report
         with closing(sqlite3.connect((tool / "components.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-            assert db.execute("SELECT IPN FROM Resistors").fetchall() == [("SYNTHETIC-20",)]
+            assert db.execute('SELECT IPN, "Library Ref", "Footprint Ref" FROM Resistors').fetchall() == [
+                ("SYNTHETIC-20", "Diode", "MiniMELF"),
+            ]
     if mode == "owned" and outcome == "success":
         assert report["colored"] and report["progress"], report
     log, = (tool / "logs").glob("*.log")
     contents = log.read_text(encoding="utf-8")
     assert f"Exit code: {code}." in contents and "\x1b" not in contents and "###" not in contents
+    if code == 0:
+        assert "Indexed " in contents and "Diodes.SchLib" in contents and "Diodes.PcbLib" in contents
+    if outcome == "warnings":
+        assert "Model name case mismatch" in contents and "Canonical name(s): 'MiniMELF'" in contents
+    if outcome == "corrupt":
+        assert "Library parsing failures" in contents and "Unsupported file format" in contents
 
 
 def test_frozen_native_tls_rejects_untrusted_loopback(packaged_repo, tmp_path):

@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -81,8 +81,44 @@ def export_dataset():
     )
 
 
+def fake_library(filename, names, *, count=None):
+    symbol = Path(filename).suffix == ".SchLib"
+    entries = [[name, "Data" if symbol else "Parameters"] for name in names if isinstance(name, str)]
+    return SimpleNamespace(
+        list_parts=lambda: names,
+        ComponentCount=len(names) if count is None else count,
+        LibType="Schematic" if symbol else "PCB",
+        LibHeader="Schematic Library Editor Binary File" if symbol else "PCB Binary Library File",
+        OleObj=SimpleNamespace(listdir=lambda: entries, parsing_issues=[]),
+        _FileHeader={"compcount": str(len(names))},
+    )
+
+
 @pytest.fixture
-def library_layout(tmp_path):
+def library_reader(monkeypatch):
+    entries = {
+        "Passives.SchLib": ["Resistor", "D"],
+        "Resistors.PcbLib": ["RES_0603_H0.55"],
+        "Legacy.SchLib": ["Resistor"],
+        "Legacy.PcbLib": ["RES_0603_H0.55"],
+        "Diodes.PcbLib": ["MiniMELF", "MicroMELF"],
+        "Other.PcbLib": ["RES_0603_H0.55"],
+    }
+    reads = []
+
+    def read_library(filename, stream):
+        reads.append((Path(filename), stream))
+        assert stream.mode == "rb"
+        key = Path(filename)
+        names = entries[key] if key in entries else entries[key.name]
+        return fake_library(filename, names)
+
+    monkeypatch.setattr("inventree_sync.library_index.pyaltiumlib.read", read_library)
+    return SimpleNamespace(entries=entries, reads=reads)
+
+
+@pytest.fixture
+def library_layout(tmp_path, library_reader):
     symbols = tmp_path / "symbols"
     footprints = tmp_path / "footprints"
     symbols.mkdir()

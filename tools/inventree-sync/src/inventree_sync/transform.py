@@ -1,4 +1,4 @@
-"""Prepare immutable Altium tables, with read-only library-file existence checks."""
+"""Prepare immutable Altium tables and validate assigned models read-only."""
 
 from dataclasses import dataclass
 import os
@@ -8,6 +8,7 @@ import stat
 from types import MappingProxyType
 from typing import Callable, Container, Mapping
 
+from .library_index import LibraryIndexes, LibraryParsingError, ModelIndex
 from .models import (
     ExcludedCategory, Exclusions, ModelKind, ModelRef, Parameter, ParameterTemplate,
     Part, PreparedTable, PreparedTables, ValidationIssue,
@@ -85,7 +86,7 @@ class LibraryLayout:
     """Absolute native paths, anchored by the caller (e.g. to a config directory).
 
     The target DbLib need not exist. Library files must exist when preparing
-    tables. No directories or files are created, opened for writing or parsed.
+    tables. Library files are opened only for reading.
     """
 
     dblib_path: Path
@@ -141,10 +142,11 @@ class MissingLibraryError(ExportValidationError):
 
 
 def resolve_model_path(ref: ModelRef, layout: LibraryLayout) -> str:
-    """Check a referenced library file and emit a Windows path relative to DbLib.
+    """Check the file and return its Windows path relative to DbLib."""
+    return _library_paths(ref, layout)[1]
 
-    Only file existence is checked, not the presence of the model inside it.
-    """
+
+def _library_paths(ref: ModelRef, layout: LibraryLayout) -> tuple[Path, str]:
     directory = layout.symbols_dir if ref.kind == "symbol" else layout.footprints_dir
     library = directory / ref.library_filename
     try:
@@ -161,7 +163,7 @@ def resolve_model_path(ref: ModelRef, layout: LibraryLayout) -> str:
         relative = os.path.relpath(library, start=layout.dblib_path.parent)
     except ValueError:
         raise ExportValidationError(f"Library {library} cannot be expressed relative to DbLib {layout.dblib_path} (different drives/shares)") from None
-    return str(PureWindowsPath(*Path(relative).parts))
+    return library, str(PureWindowsPath(*Path(relative).parts))
 
 
 class _MissingAssignment(ExportValidationError):
@@ -218,14 +220,21 @@ class _ResolvedModel:
     value: str
 
 
+@dataclass(frozen=True, slots=True)
+class _IndexedLibrary:
+    relative: str
+    index: ModelIndex
+
+
 class _ModelChecks:
     """Resolve both assignments independently. Register only complete pairs."""
 
-    def __init__(self, layout: LibraryLayout, issues: list[ValidationIssue]):
+    def __init__(self, layout: LibraryLayout, issues: list[ValidationIssue], libraries: LibraryIndexes):
         self.layout = layout
         self.issues = issues
         self.exclusions: list[ValidationIssue] = []
-        self.paths: dict[tuple[ModelKind, str], str | ExportValidationError] = {}
+        self.libraries = libraries
+        self.paths: dict[tuple[ModelKind, str], _IndexedLibrary | ExportValidationError] = {}
         self.seen: dict[tuple[ModelKind, str], tuple[ModelRef, str]] = {}
         self.users: dict[tuple[ModelKind, str], list[tuple[Part, str, str]]] = {}
         self.conflicts: dict[tuple[ModelKind, str], str] = {}
@@ -252,7 +261,8 @@ class _ModelChecks:
         key = (kind, ref.library_filename)
         if key not in self.paths:
             try:
-                self.paths[key] = resolve_model_path(ref, self.layout)
+                filename, relative = _library_paths(ref, self.layout)
+                self.paths[key] = _IndexedLibrary(relative, self.libraries.get(filename, kind))
             except ExportValidationError as exc:
                 self.paths[key] = exc
         result = self.paths[key]
@@ -263,9 +273,23 @@ class _ModelChecks:
             ))
             return None
         if isinstance(result, ExportValidationError):
-            self.issues.append(ValidationIssue(part, path, "Library path errors", str(result), name, value))
+            problem = "Library parsing failures" if isinstance(result, LibraryParsingError) else "Library path errors"
+            self.issues.append(ValidationIssue(part, path, problem, str(result), name, value))
             return None
-        return _ResolvedModel(ref, result, value)
+        if ref.model_name not in result.index.names:
+            candidates = result.index.case_matches(ref.model_name)
+            model = f"{kind.title()} {ref.model_name!r} in library {result.index.path}"
+            if candidates:
+                problem = "Model name case mismatches"
+                reason = f"Model name case mismatch for {model}. Canonical name(s): {', '.join(map(repr, candidates))}."
+            else:
+                problem = f"Missing {kind}s"
+                reason = f"{model} was not found."
+            self.exclusions.append(ValidationIssue(
+                part, path, problem, reason, name, value, "Check the exact model name in the assigned library.",
+            ))
+            return None
+        return _ResolvedModel(ref, result.relative, value)
 
     def register(self, part: Part, path: str, model: _ResolvedModel) -> None:
         context = f"Part pk={part.pk} IPN={part.ipn!r}, category pk={part.category_pk} path={path!r}"
@@ -286,11 +310,12 @@ class _ModelChecks:
 def prepare_tables(
     dataset: PreparedDataset, layout: LibraryLayout, *,
     progress: Callable[[int, int], None] | None = None,
+    library_indexes: LibraryIndexes | None = None,
 ) -> PreparedTables:
     """Return a verified selection or fail without exposing an incomplete result."""
     category_pks = validate_source_groups(dataset)
     issues = ipn_issues(dataset.tree, dataset.parts.values())
-    checks = _ModelChecks(layout, issues)
+    checks = _ModelChecks(layout, issues, library_indexes or LibraryIndexes())
     eligible: dict[int, tuple[Part, ...]] = {}
     fields: dict[int, dict[str, str | None]] = {}
     processed = 0

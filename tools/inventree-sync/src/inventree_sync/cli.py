@@ -20,6 +20,7 @@ from .config import (
 from .reporting import Reporter, Stage, interactive
 from .retrieval import DatasetError, retrieve_dataset
 from .sqlite import DatabaseError, Publication, validate_sqlite_tables, write_sqlite_database
+from .library_index import LibraryIndexes
 from .transform import LibraryLayout, prepare_tables
 from .validate import ComponentErrors, ExportValidationError
 
@@ -173,19 +174,25 @@ def main(argv: list[str] | None = None) -> int:
         else:
             report.stage(Stage.PREPARE)
             layout = LibraryLayout(sync.dblib, libraries.symbols, libraries.footprints)
-            prepared = prepare_tables(dataset, layout, progress=report.progress)
+            report.status("INFO", "Indexing referenced Altium libraries and validating model names.")
+            libraries = LibraryIndexes(note=report.note)
+            try:
+                prepared = prepare_tables(dataset, layout, progress=report.progress, library_indexes=libraries)
+            finally:
+                symbol_libraries, symbols = libraries.counts("symbol")
+                footprint_libraries, footprints = libraries.counts("footprint")
+                report.status("INFO", "Altium library indexing results.",
+                              f"{'Symbol libraries:':<23}{symbol_libraries}",
+                              f"{'Footprint libraries:':<23}{footprint_libraries}",
+                              f"{'Symbols indexed:':<23}{symbols}",
+                              f"{'Footprints indexed:':<23}{footprints}")
             stats["Exportable components"] = sum(len(table.rows) for table in prepared.tables)
             report.exclusions(prepared.exclusions)
             report.status("OK", "Component identifiers validated.")
-            report.status("OK", "Library references validated for eligible components.")
+            report.status("OK", "Exact Altium model names verified for eligible components.")
             report.status("OK", "Component parameters processed.")
             unit = "table" if len(prepared.tables) == 1 else "tables"
             report.status("OK", f"{len(prepared.tables)} database {unit} prepared.")
-            if args.command == "validate":
-                for kind, field in (("symbol", "Library Path"), ("footprint", "Footprint Path")):
-                    count = len({row[field] for table in prepared.tables for row in table.rows})
-                    report.status("INFO", f"Referenced {kind} libraries: {count}")
-                report.status("INFO", "Library files checked, binary models not inspected.")
             report.stage(Stage.GENERATE)
             if args.command == "validate":
                 validate_sqlite_tables(prepared, events=report)

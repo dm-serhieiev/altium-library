@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,8 +27,13 @@ def main():
     root = exe.parent
     (root / "symbols").mkdir()
     (root / "footprints").mkdir()
-    (root / "symbols" / "Example.SchLib").write_bytes(b"synthetic")
-    (root / "footprints" / "Example.PcbLib").write_bytes(b"synthetic")
+    repo = Path(__file__).resolve().parents[3]
+    shutil.copyfile(repo / "symbols/Diodes.SchLib", root / "symbols/Diodes.SchLib")
+    footprint = root / "footprints/Diodes.PcbLib"
+    if outcome == "corrupt":
+        footprint.write_bytes(b"invalid compound document")
+    else:
+        shutil.copyfile(repo / "footprints/Diodes.PcbLib", footprint)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -38,16 +44,17 @@ def main():
                 self.end_headers()
                 return
             parameters = [
-                {"pk": 1, "model_id": 20, "template": 1, "data": "Example.SchLib:Resistor",
+                {"pk": 1, "model_id": 20, "template": 1, "data": "Diodes.SchLib:Diode",
                  "template_detail": {"pk": 1, "name": "Altium Symbol", "units": ""}},
-                {"pk": 2, "model_id": 20, "template": 2, "data": "Example.PcbLib:R0603",
+                {"pk": 2, "model_id": 20, "template": 2, "data": "Diodes.PcbLib:MiniMELF",
                  "template_detail": {"pk": 2, "name": "Altium Footprint", "units": ""}},
             ]
             records = ([{"pk": 1, "name": "Resistors", "parent": None}]
                        if self.path.startswith("/api/part/category/") else
                        [{"pk": 20, "IPN": "SYNTHETIC-20", "category": 1, "parameters": parameters}])
             if outcome == "warnings" and self.path.startswith("/api/part/?"):
-                records.append({"pk": 21, "IPN": "SYNTHETIC-21", "category": 1, "parameters": []})
+                wrong_case = dict(parameters[1], pk=3, model_id=21, data="Diodes:MINIMELF")
+                records.append({"pk": 21, "IPN": "SYNTHETIC-21", "category": 1, "parameters": [wrong_case]})
             if check_progress and self.path.startswith("/api/part/?"):
                 if "offset=1" in self.path:
                     progress_seen.wait(5)

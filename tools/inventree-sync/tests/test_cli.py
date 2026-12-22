@@ -66,8 +66,9 @@ def test_read_only_commands_without_modifying_files(export_config, source_datase
     assert result.err == ""
     if command == "validate":
         assert all(text in result.out for text in (
-            "Validation completed successfully", "1 database table prepared", "Components: 2", "Referenced symbol libraries: 1",
-            "Referenced footprint libraries: 1", "Schema and records verified", "binary models not inspected", "No database files modified",
+            "Validation completed successfully", "1 database table prepared", "Components: 2",
+            "Symbol libraries:      1", "Footprint libraries:   1", "Schema and records verified",
+            "Exact Altium model names verified", "No database files modified",
         ))
     else:
         assert "Components: 2" in result.out
@@ -692,3 +693,99 @@ def test_inspect_skips_model_checks_and_exclusion_reporting(
     assert "Inspection completed successfully" in result.out
     assert "Skipped components" not in result.out and "excluded from export" not in result.out
     assert not load_config(export_config).sync.output.exists()
+
+
+@pytest.mark.parametrize("command", ["sync", "validate"])
+def test_missing_model_issues_and_case_mismatch(
+    source_dataset, exclusion_datasets, export_config, library_reader, command, capsys,
+):
+    complete, _ = exclusion_datasets
+    source_dataset.return_value = complete
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    output = load_config(export_config).sync.output
+    original = output.read_bytes()
+    library_reader.reads.clear()
+    parameters = {pk: dict(values) for pk, values in complete.parameters.items()}
+    for pk, key, value in (
+        (20, 10, "Passives:AbsentSymbol"),
+        (20, 11, "Resistors:AbsentFootprint"),
+        (22, 10, "Passives:RESISTOR"),
+        (23, 11, "Resistors:AbsentFootprint"),
+    ):
+        parameters[pk][key] = replace(parameters[pk][key], data=value)
+    source_dataset.return_value = replace(complete, parameters=parameters)
+    assert main([command]) == 0
+    report = capsys.readouterr()
+    assert "Components excluded from export: 3." in report.out
+    assert "Categories excluded from export: 1." in report.out
+    for label, count in (("Missing symbols", 1), ("Missing footprints", 2),
+                         ("Model name case mismatches", 1), ("Validation issues", 4)):
+        assert re.search(rf"{label}: +{count}", report.out)
+    assert {path.name for path, _ in library_reader.reads} == {"Passives.SchLib", "Resistors.PcbLib"}
+    assert len(library_reader.reads) == 2
+    entries = "\n".join(file.read_text(encoding="utf-8") for file in (export_config.parent / "logs").glob("*.log"))
+    assert "Symbol 'AbsentSymbol'" in entries and "Footprint 'AbsentFootprint'" in entries
+    assert "Symbol 'RESISTOR'" in entries and "Canonical name(s): 'Resistor'" in entries
+    assert "Components / Connectors" in entries and "value='Passives:RESISTOR'" in entries
+    assert "Resistors.PcbLib" in entries and "Part pk=20" in entries
+    if command == "sync":
+        with closing(sqlite3.connect(output.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").fetchall() == [
+                ("Resistors",), ("Switches",),
+            ]
+            assert db.execute('SELECT "InvenTree PK" FROM Resistors').fetchall() == [("21",)]
+    else:
+        assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize("command", ["sync", "validate"])
+@pytest.mark.parametrize("failure", ["invalid-format", "permission-denied", "short-enumeration"])
+def test_library_failure_preserves_existing_snapshot(
+    source_dataset, export_config, library_reader, monkeypatch, command, capsys, failure,
+):
+    from inventree_sync.library_index import pyaltiumlib
+
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    destination = load_config(export_config).sync.output
+    before = destination.read_bytes()
+    original_reader = pyaltiumlib.read
+    calls = []
+
+    def fail_reader(filename, stream):
+        if Path(filename).suffix == ".PcbLib":
+            calls.append(stream)
+            if failure == "invalid-format":
+                raise ValueError("Unsupported file format")
+            if failure == "permission-denied":
+                raise PermissionError("Cannot read file")
+            index = original_reader(filename, stream)
+            index.ComponentCount += 1
+            return index
+        return original_reader(filename, stream)
+
+    monkeypatch.setattr(pyaltiumlib, "read", fail_reader)
+    assert main([command]) == 2
+    report = capsys.readouterr()
+    assert "Library parsing failures" in report.err and "Components excluded from export" not in report.out
+    assert len(calls) == 1 and calls[0].closed
+    assert destination.read_bytes() == before
+    assert set(destination.parent.iterdir()) == {destination}
+    logs = "\n".join(file.read_text(encoding="utf-8") for file in (export_config.parent / "logs").glob("*.log"))
+    assert "Resistors.PcbLib" in logs and "Part pk=20" in logs
+
+
+def test_no_eligible_parts_when_all_exact_models_are_missing(
+    export_dataset, source_dataset, export_config, library_reader, capsys,
+):
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    destination = load_config(export_config).sync.output
+    before = destination.read_bytes()
+    library_reader.entries["Resistors.PcbLib"] = ["OtherFootprint"]
+    assert main(["sync"]) == 2
+    report = capsys.readouterr()
+    assert "No eligible components remain" in report.err
+    assert "Missing footprints: 2" in report.out
+    assert destination.read_bytes() == before

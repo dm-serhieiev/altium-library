@@ -47,7 +47,7 @@ Follow the [API contract](tools/inventree-sync/README.md#inventree-api-and-authe
 
 Complete pagination; retain local tree/scope/Part validation after server filtering. Authorization/HTTP/malformed-pagination/unsupported-response failures must not become empty data. Determine supported behavior from the actual API contract, not guesses. Preserve authenticated redirect refusal and all transport/security checks.
 
-For `sync` and `validate`, follow the [component exclusion policy](tools/inventree-sync/README.md#component-exclusions). Check both Altium references independently. Skip the entire Part only for absent, blank or malformed assignments or a missing required library file. Log each issue and each newly empty category, count distinct skipped Parts and report warnings. Keep all other validation strict. No eligible Parts means code 2 and no publication. `inspect` remains source-only.
+For `sync` and `validate`, follow the [component exclusion policy](tools/inventree-sync/README.md#component-exclusions). Check both Altium references independently. Skip the entire Part for absent, blank or malformed assignments, a missing required library file or an exact model name absent from a verified catalog. Case-only matches are exclusions. Unreadable, corrupt, unsupported and unreliable catalogs fail the export. Log each issue and each newly empty category, count distinct skipped Parts and report warnings. Keep all other validation strict. No eligible Parts means code 2 and no publication. `inspect` remains source-only.
 
 Only leaves with eligible Parts create tables. Exact leaf names become table names. Empty leaves need no schema discovery. Enforce the naming grammar, sqlite_ reservation and case-insensitive table uniqueness in the technical reference; never rename or truncate identifiers.
 
@@ -61,7 +61,7 @@ Preserve original text in PreparedDataset. In PreparedTables, format ordinary va
 
 Keep strings such as 0603, 1%, 1E3 and =example textual. Do not emit placeholder strings None/NaN/NULL. Never return partial tables after validation failure.
 
-Parse Altium Symbol/Footprint using the [technical reference syntax](docs/library-convention.md#accepted-reference-syntax). Preserve the library and model names exactly and use only explicit assignments. Treat naming conventions as engineering recommendations. Check configured library files and relative paths from DbLib. Do not claim binary model/pin/3D inspection. Do not synthesize Comment from Value; symbol Comment uses =Value. Explicit ordinary Comment parameters export normally.
+Parse Altium Symbol/Footprint using the [technical reference syntax](docs/library-convention.md#accepted-reference-syntax). Preserve the library and model names exactly and use only explicit assignments. Treat naming conventions as engineering recommendations. Check configured files and DbLib-relative paths. Index only referenced files read-only with the pinned pyAltiumLib reader and verify exact model membership. Scope the cache to one export. Pin, geometry and 3D verification remain outside synchronization. Do not synthesize Comment from Value; symbol Comment uses =Value. Explicit ordinary Comment parameters export normally.
 
 ### SQLite integrity and publication
 

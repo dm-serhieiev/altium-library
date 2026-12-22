@@ -33,17 +33,18 @@ The application never writes to InvenTree or edits Altium/3D files. It does not 
 | `categories.py` | Category tree, scope, leaf groups and table-name validation |
 | `retrieval.py` | Scoped retrieval and construction of PreparedDataset |
 | `schema.py` | Dynamic column discovery from actual Part parameters |
+| `library_index.py` | Read-only Altium model catalogs, integrity checks and per-run cache |
 | `transform.py` | Model references, paths and textual unit formatting |
 | `validate.py` | Logical export, identifier, row and model-conflict checks |
 | `sqlite.py` | In-memory validation, snapshot writing, verification and publication |
 
-Raw API JSON stays in the HTTP/adapter boundary. `prepare_tables(dataset, layout)` remains a separate Python API: no HTTP, SQL, output directories or database writes. Its only filesystem work checks referenced library files. It returns complete prepared tables or raises a contextual error.
+Raw API JSON stays in the HTTP/adapter boundary. `prepare_tables(dataset, layout)` remains a separate Python API: no HTTP, SQL, output directories or database writes. Its only filesystem work reads referenced Altium libraries and checks their paths. It returns complete prepared tables or raises a contextual error.
 
 `PreparedDataset` contains the category tree, root PK, scope PKs, Parts indexed by PK, parameters indexed by Part PK and template PK, referenced templates indexed by PK, and leaf-category groups. Frozen records/read-only mappings retain original source text. `PreparedTables` contains immutable schemas, rows and an exclusion report. The report stays outside SQLite.
 
 The logical records are `ColumnDefinition(name, template_pk)`, `TableSchema(category_pk, name, category_path, columns)`, `PreparedTable(category_pk, name, category_path, columns, rows)` and `PreparedTables(tables, exclusions=Exclusions())`. A technical column has `template_pk=None`; a dynamic column has its positive template PK. Collections are tuples; prepared rows are read-only mappings of `str` to `str | None`.
 
-Public pipeline entry points are `retrieve_dataset(config_path, auth=None)` (accepting a path or Config object), `build_table_schemas(dataset)`, `prepare_tables(dataset, layout)`, `validate_sqlite_tables(prepared)` and `write_sqlite_database(prepared, destination)`. Basic-mode Python callers must supply the runtime `HTTPBasicAuth`; retrieval does not prompt for it. `ExportValidationError` is the logical validation base, with `SchemaError` and `ModelReferenceError` specializations; publication failures use `DatabaseError`. No stage returns a partial result after failure.
+Public pipeline entry points are `retrieve_dataset(config_path, auth=None)` (accepting a path or Config object), `build_table_schemas(dataset)`, `prepare_tables(dataset, layout)`, `validate_sqlite_tables(prepared)` and `write_sqlite_database(prepared, destination)`. Basic-mode Python callers must supply the runtime `HTTPBasicAuth`; retrieval does not prompt for it. `ExportValidationError` is the logical validation base, with `SchemaError`, `ModelReferenceError` and `LibraryParsingError` specializations; publication failures use `DatabaseError`. No stage returns a partial result after failure.
 
 ## Project structure and development environment
 
@@ -196,11 +197,11 @@ InvenTree applies category parameters and inheritance to concrete Parts. Consume
 
 ### Component exclusions
 
-`sync` and `validate` check `Altium Symbol` and `Altium Footprint` independently for every Part. Skip the whole Part if either assignment is absent, null, empty, whitespace-only or malformed, or its library name does not resolve to an existing regular `.SchLib` or `.PcbLib` file. Naming style has no effect on eligibility when the reference is technically valid. Each exported row contains both assigned model references. `inspect` stops at source checks without resolving models.
+`sync` and `validate` check `Altium Symbol` and `Altium Footprint` independently for every Part. Exclude the Part when an assignment is missing, blank or malformed, when the required library file is missing, or when the exact model is absent from a verified catalog. A case-only match is an exclusion and the log lists the canonical name. `inspect` stops after source checks.
 
-Only these model issues are recoverable. Check global IPNs, parameter ownership, template metadata and ordinary values on the entire source. Ambiguous assignments, library inspection errors such as access denied, unrepresentable relative paths, conflicting exported models and schema conflicts remain fatal. Retrieval, SQLite verification and publication safeguards apply even when other Parts were skipped.
+An unreadable, corrupt or unsupported existing library or an unreliable model enumeration is fatal. Check global IPNs, parameter ownership, template metadata and ordinary values on the entire source. Ambiguous assignments, unrepresentable relative paths, conflicting exported models and schema conflicts are also fatal. Retrieval, SQLite verification and publication safeguards apply even when other Parts were skipped.
 
-Stage 4 groups warnings by cause. Count a skipped Part once by PK and each independent model issue once. Count a skipped category only when it had source Parts and all were excluded. Initially empty leaves do not count. Each model issue and each skipped category adds one warning, in addition to unrelated warnings. The log identifies the Part PK, IPN, full category path, parameter, supplied value, reason and expected file when known. Category records include the name, full path, source count and reason.
+Stage 4 reports the counts of successfully indexed libraries and models by kind. Exclusion warnings and the final summary group issues by cause and count each skipped Part once by PK. A skipped category counts only when it had source Parts and all were excluded. Each model issue and each skipped category adds one warning. The log includes Part PK, IPN, category path, parameter, original reference, library path, requested name, cause and case-only matches where available. Category records include the name, full path, source count and reason.
 
 `validate` reports exportable rows and tables, then verifies the eligible snapshot in memory. `sync` reports rows actually published. A successful sync with exclusions returns 0 and prints `[WARNING] Synchronization completed with warnings.` The new snapshot replaces the previous one in full. Skipped Parts, columns unique to them and tables with no eligible Parts disappear. If no Part qualifies anywhere, both commands fail with code 2 before SQLite generation and the existing database stays untouched.
 
@@ -283,7 +284,7 @@ Every exported Part requires two unambiguous, nonblank assignments. For example,
 
 ```text
 Altium Symbol = Passives:Resistor
-Altium Footprint = Resistors:RES_0603_H0.55
+Altium Footprint = Resistors:RES-0603
 ```
 
 `parse_model_ref(value, kind)` requires two nonblank portions separated by exactly one colon. The library portion must be a safe Windows file basename. It rejects directory separators, path components, reserved device names, invalid filename characters and control characters. An extensionless name without periods gets `.SchLib` or `.PcbLib` according to model type. When a period is present, use the exact extension for the model type.
@@ -292,7 +293,15 @@ Model names are identifiers. Short names such as `R`, mixed-case names such as `
 
 LibraryLayout requires absolute native Paths for DbLib, symbols and footprints, resolved by the caller. Resolve the file under the configured library directory and verify a regular file with `stat()`, caching each library check per preparation. Emit Windows-backslash paths relative to the **DbLib parent directory**. Standard examples: `..\symbols\Passives.SchLib` and `..\footprints\Resistors.PcbLib`. Different drives/shares that cannot be expressed relatively fail; no absolute fallback exists.
 
-With the standard layout, `Diodes:MiniMELF` produces `MiniMELF` in `Footprint Ref` and `..\footprints\Diodes.PcbLib` in `Footprint Path`. Within each model kind, exported model names must be unique case-insensitively across different libraries. Reusing the same model from the same library is valid. Symbol and footprint namespaces are separate. Validation checks references/file existence only, not binary library contents, internal model presence, pins or 3D assets.
+With the standard layout, `Diodes:MiniMELF` produces `MiniMELF` in `Footprint Ref` and `..\footprints\Diodes.PcbLib` in `Footprint Path`. Within each model kind, exported model names must be unique case-insensitively across different libraries. Reusing the same model from the same library is valid. Symbol and footprint namespaces are separate. Model names must match the canonical name in the assigned file exactly, including case. Keep the source spelling in exported fields.
+
+### Read-only library indexing
+
+The pinned [pyAltiumLib 0.8.1](https://pypi.org/project/pyaltiumlib/) runtime dependency reads the catalog of each referenced `.SchLib` or `.PcbLib` using `pyaltiumlib.read()` and `list_parts()`. The utility owns the read-only stream and closes it even if parsing fails. A cache keyed by model kind and resolved path stores only model names and a case-folded lookup for diagnostics. It is discarded when the export finishes. Only explicitly referenced libraries are loaded, with one parser invocation per cache key, including failed parses.
+
+The index checks the reader's header and declared model count, the OLE model storage count and container diagnostics. Missing count metadata, duplicate names or an incomplete enumeration stop publication. Known warnings about unsupported drawing records can be logged when the catalog remains valid. Other structural or unclassified parser warnings fail validation. Stage 4 keeps its component progress and records bounded diagnostics for each library in the run log.
+
+Validation covers name membership and the integrity of the catalog used for that check. Its coverage depends on the library formats and naming encodings supported by the pinned reader. Check graphics, pin types, pads, placement, 3D models and electrical or mechanical compatibility in the design workflow.
 
 ## SQLite database
 
@@ -367,7 +376,7 @@ If execution policy blocks scripts, use a process-only invocation:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\inventree-sync\build.ps1
 ```
 
-The script resolves paths from PSScriptRoot; -Python selects the interpreter for initial environment creation. It uses the single ignored .venv, checks Python 3.11+, installs test/build extras and runs the full suite. It includes the native truststore Windows backend explicitly and builds a unique onefile/console PyInstaller candidate from src/run.py under build/, then runs real executable smoke tests before atomically replacing tools/inventree-sync.exe. Failures preserve the old executable. Clean only owned candidates; no launcher, permanent distribution directory or archive is produced.
+The script resolves paths from PSScriptRoot; -Python selects the interpreter for initial environment creation. It uses the single ignored .venv, checks Python 3.11+, installs test/build extras and runs the full suite. It bundles the native truststore backend, pyAltiumLib, olefile, svgwrite and the library reader distribution metadata with license notices. PyInstaller builds a unique onefile console candidate from src/run.py under build/. The build runs executable smoke tests before atomically replacing tools/inventree-sync.exe. Failures preserve the old executable. Clean only owned candidates; no launcher, permanent distribution directory or archive is produced.
 
 Frozen execution needs no Python installation. Console ownership detection keeps Explorer-owned interactive consoles open for Enter on success/help/errors, preserving exit codes. Account for the PyInstaller parent/child pair. Existing terminals, redirected streams and CI never pause; uncertain detection must not block automation.
 
@@ -375,9 +384,9 @@ The [Windows workflow](../../.github/workflows/inventree-sync-windows.yml) uses 
 
 ## Testing
 
-Ordinary tests use anonymized fixtures and mocks without production credentials, live InvenTree, ODBC or Altium. Local TLS tests use a temporary private CA trusted only within a test context, plus untrusted and mismatched certificates. No Windows root is installed. They cover HTTP/auth/pagination/retries, nested metadata/scope, mixed schemas/exclusions, model references/paths, text/units, direct writer validation, lock/sidecar failures, previous snapshot preservation, configuration, CLI, console and build policies.
+Ordinary tests use anonymized fixtures and mocks without production credentials, live InvenTree, ODBC or Altium. Local TLS tests use a temporary private CA trusted only within a test context, plus untrusted and mismatched certificates. No Windows root is installed. They cover HTTP/auth/pagination/retries, nested metadata/scope, mixed schemas/exclusions, model references/paths, text/units, direct writer validation, lock/sidecar failures, previous snapshot preservation, configuration, CLI, console and build policies. Library-reader mocks cover cache reuse, incomplete catalogs, access errors and parser diagnostics. Integration tests index the repository libraries in read-only mode and check representative canonical names.
 
-Real executable tests are opt-in outside builds with `--sync-executable <absolute-exe-path>`; see [tests/conftest.py](tests/conftest.py). They use disposable layouts/unrelated cwd, missing/invalid config, help/errors, loopback TLS rejection, real secure input, logs, console colors, progress and terminal/Explorer scenarios. Never use production credentials or modify tracked outputs. Report platform prerequisite skips. Native ODBC integration belongs to the [setup-odbc suite](../setup-odbc/README.md#verification).
+Real executable tests are opt-in outside builds with `--sync-executable <absolute-exe-path>`; see [tests/conftest.py](tests/conftest.py). They use disposable layouts/unrelated cwd, missing/invalid config, help/errors, loopback TLS rejection, real secure input, logs, console colors, progress and terminal/Explorer scenarios. They copy representative libraries into a disposable layout and check exact name export, case mismatch and a fatal unreadable catalog. Never use production credentials or modify tracked outputs. Report platform prerequisite skips. Native ODBC integration belongs to the [setup-odbc suite](../setup-odbc/README.md#verification).
 
 ## Error handling and exit codes
 
@@ -385,7 +394,7 @@ Real executable tests are opt-in outside builds with `--sync-executable <absolut
 |---|---|
 | 0 | Success, including a verified export with component exclusions |
 | 1 | Unexpected internal/runtime failure |
-| 2 | Configuration, input or source/export validation error, including no eligible Parts |
+| 2 | Configuration, input or source/export validation error, including a library indexing failure or no eligible Parts |
 | 3 | API, authentication, authorization or transport failure |
 | 4 | Database, filesystem, lock, verification or publication failure |
 
@@ -393,4 +402,4 @@ Expected failures are concise and contextual, with Part PK/IPN, category PK/path
 
 ## Limitations
 
-The application supports the documented response contract, not arbitrary API schemas or automatic fallbacks. It cannot see permission-hidden children or guarantee transactional consistency across server requests. It validates exported references, not library binary contents, pin compatibility, geometry or electrical interchangeability. Unit formatting is limited scalar suffix handling. Category/IPN engineering conventions are human-maintained, not runtime data generators. SQLite tests do not establish installed-driver or Altium compatibility.
+The application supports the documented response contract, not arbitrary API schemas or automatic fallbacks. It cannot see permission-hidden children or guarantee transactional consistency across server requests. Library validation covers catalog membership. Pin compatibility, geometry and electrical interchangeability require engineering verification. Unit formatting is limited scalar suffix handling. Category/IPN engineering conventions are human-maintained, not runtime data generators. SQLite tests do not establish installed-driver or Altium compatibility.

@@ -19,43 +19,40 @@ LibrarySearchPath=
 OrcadMultiValueDelimiter=,
 SearchSubDirectories=0
 SchemaName=ALTIUM
-LastFocusedTable=Ceramic Capacitors
+LastFocusedTable=Tantalum Capacitors
 [Table1]
 SchemaName=
 TableName=Ceramic Capacitors
 Enabled=True
 UserWhere=0
 UserWhereText=
-BrowserOrder_Sorting=
-BrowserOrder_Grouping=
-BrowserOrder_Visible=IPN0=237|Library Ref0=132|Library Path0=230|Footprint Ref0=151|Footprint Path0=265|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Capacitance0=145|Voltage Rating0=166|Dielectric0=121
 [Table2]
 SchemaName=
 TableName=Fixed Resistors
 Enabled=True
 UserWhere=0
 UserWhereText=
-BrowserOrder_Sorting=
-BrowserOrder_Grouping=
-BrowserOrder_Visible=IPN0=194|Library Ref0=132|Library Path0=230|Footprint Ref0=151|Footprint Path0=250|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Resistance0=130|Tolerance0=125|Power Rating0=154
 [Table3]
 SchemaName=
 TableName=Schottky Diodes
 Enabled=True
 UserWhere=0
 UserWhereText=
-BrowserOrder_Sorting=
-BrowserOrder_Grouping=
-BrowserOrder_Visible=IPN0=147|Library Ref0=141|Library Path0=219|Footprint Ref0=151|Footprint Path0=234|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Reverse Voltage0=177|Forward Current0=180|Forward Voltage0=181
 [Table4]
 SchemaName=
 TableName=Signal Diodes
 Enabled=True
 UserWhere=0
 UserWhereText=
+[Table5]
+SchemaName=
+TableName=Tantalum Capacitors
+Enabled=True
+UserWhere=0
+UserWhereText=
 BrowserOrder_Sorting=
 BrowserOrder_Grouping=
-BrowserOrder_Visible=IPN0=153|Library Ref0=132|Library Path0=219|Footprint Ref0=151|Footprint Path0=234|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Reverse Voltage0=177|Forward Current0=180|Forward Voltage0=181|Reverse Recovery Time0=234
+BrowserOrder_Visible=IPN0=207|Library Ref0=180|Library Path0=230|Footprint Ref0=151|Footprint Path0=265|InvenTree PK0=152|Value0=90|Package0=112|Mounting Type0=170|Capacitance0=145|Voltage Rating0=166
 [FieldMap1]
 Options=FieldName=Ceramic Capacitors.IPN|TableNameOnly=Ceramic Capacitors|FieldNameOnly=IPN|FieldType=0|ParameterName=IPN|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
 [FieldMap2]
@@ -96,3 +93,13 @@ Options=FieldName=Signal Diodes.Library Path|TableNameOnly=Signal Diodes|FieldNa
 Options=FieldName=Signal Diodes.Footprint Ref|TableNameOnly=Signal Diodes|FieldNameOnly=Footprint Ref|FieldType=1|ParameterName=[Footprint Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
 [FieldMap20]
 Options=FieldName=Signal Diodes.Footprint Path|TableNameOnly=Signal Diodes|FieldNameOnly=Footprint Path|FieldType=1|ParameterName=[Footprint Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap21]
+Options=FieldName=Tantalum Capacitors.IPN|TableNameOnly=Tantalum Capacitors|FieldNameOnly=IPN|FieldType=0|ParameterName=IPN|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap22]
+Options=FieldName=Tantalum Capacitors.Library Ref|TableNameOnly=Tantalum Capacitors|FieldNameOnly=Library Ref|FieldType=1|ParameterName=[Library Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap23]
+Options=FieldName=Tantalum Capacitors.Library Path|TableNameOnly=Tantalum Capacitors|FieldNameOnly=Library Path|FieldType=1|ParameterName=[Library Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap24]
+Options=FieldName=Tantalum Capacitors.Footprint Ref|TableNameOnly=Tantalum Capacitors|FieldNameOnly=Footprint Ref|FieldType=1|ParameterName=[Footprint Ref]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0
+[FieldMap25]
+Options=FieldName=Tantalum Capacitors.Footprint Path|TableNameOnly=Tantalum Capacitors|FieldNameOnly=Footprint Path|FieldType=1|ParameterName=[Footprint Path]|VisibleOnAdd=False|AddMode=0|RemoveMode=0|UpdateMode=0

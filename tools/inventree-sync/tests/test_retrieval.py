@@ -198,7 +198,7 @@ def test_inspect_runs_actual_workflow(scoped_transport, fixture_record, runtime_
     assert main(["inspect"]) == 0
     output = capsys.readouterr()
     assert output.err == ""
-    for expected in ("Electronic Components", "PK 1", "Categories in scope: 3", "Components: 2", "Populated leaf categories: 1", "Part parameters: 2", "Distinct ParameterTemplates: 1", "Nested parameter retrieval: used"):
+    for expected in ("Electronic Components", "Root category PK: 1", "Categories in scope: 3", "Components: 2", "Populated leaf categories: 1", "Part parameters: 2", "Distinct ParameterTemplates: 1", "Nested parameter retrieval: used"):
         assert expected in output.out
     assert runtime_token not in output.out
     assert "Authorization" not in output.out

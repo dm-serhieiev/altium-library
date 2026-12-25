@@ -274,14 +274,26 @@ def test_invalid_basic_credentials_fail_without_exposing_values(username, passwo
         InvenTreeClient(InvenTreeSettings("http://localhost"), HTTPBasicAuth(username, password))
 
 
-@pytest.mark.parametrize("status,challenge,reason", [(401, "Basic realm=api", "authentication failed"), (403, "", "insufficient permissions"), (401, "Digest realm=api", "unsupported by Basic")])
-def test_basic_authentication_diagnostics(monkeypatch, runtime_auth, status, challenge, reason):
+@pytest.mark.parametrize("status,challenge,detail,reason,rejected", [
+    (401, "Basic realm=api", "Invalid username/password.", "Invalid username or password", True),
+    (403, "", "Invalid username/password.", "Invalid username or password", True),
+    (403, "", "You do not have permission to perform this action.", "Insufficient permissions", False),
+    (401, "Digest realm=api", "Authentication credentials were not provided.", "Authentication was not accepted", False),
+    (401, "Bearer realm=api", "INVE-W20: Password authentication not allowed due to MFA",
+     "does not accept the selected authentication method", False),
+    (401, "Basic realm=api", None, "Authentication was not accepted", False),
+])
+def test_basic_authentication_diagnostics(monkeypatch, runtime_auth, status, challenge, detail, reason, rejected):
+    from inventree_sync.api import CredentialRejected
+
     session = Mock()
     monkeypatch.setattr(requests, "Session", Mock(return_value=session))
-    session.get.return_value = response(status=status, headers={"WWW-Authenticate": challenge})
+    payload = {"detail": detail, "authorization": runtime_auth.password}
+    session.get.return_value = response(payload, status=status, headers={"WWW-Authenticate": challenge})
     with InvenTreeClient(InvenTreeSettings("http://localhost"), runtime_auth) as client:
         with pytest.raises(APIError, match=reason) as error:
             list(client.iter_categories())
+    assert isinstance(error.value, CredentialRejected) is rejected
     assert runtime_auth.password not in str(error.value)
     assert "Authorization" not in str(error.value)
     assert session.get.call_count == 1
@@ -336,7 +348,7 @@ def test_retry_progress_counts_only_accepted_pages(transport, fixture_record):
     from unittest.mock import call
 
     client, session, _ = transport
-    events = client.events = Mock()
+    events = client.events = Mock(spec=["version", "page", "retry", "authenticated"])
     sample = fixture_record("api570")
     first, last = sample["pages"]
     session.get.side_effect = [response(first), response(status=503), response(last)]
@@ -345,7 +357,7 @@ def test_retry_progress_counts_only_accepted_pages(transport, fixture_record):
     assert items[0].templates[0].units == "ohm"
     assert items[1].parameters == ()
     assert session.get.call_count == 3
-    assert events.method_calls == [call.page("part/", 1, 1, 2), call.retry("part/", 503, 1, 1.0),
+    assert events.method_calls == [call.authenticated(), call.page("part/", 1, 1, 2), call.retry("part/", 503, 1, 1.0),
                                    call.page("part/", 2, 2, 2)]
     for request in session.get.call_args_list:
         query = dict(parse_qsl(urlsplit(request.args[0]).query))
@@ -354,7 +366,7 @@ def test_retry_progress_counts_only_accepted_pages(transport, fixture_record):
 
 def test_invalid_last_page_is_never_counted(transport):
     client, session, _ = transport
-    events = client.events = Mock()
+    events = client.events = Mock(spec=["version", "page", "retry", "authenticated"])
     session.get.return_value = response({"count": 2, "results": [category(1)], "next": None})
     with pytest.raises(APIError, match="pagination count"):
         list(client.iter_categories())

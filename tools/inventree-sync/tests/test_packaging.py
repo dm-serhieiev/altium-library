@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -111,6 +112,8 @@ def test_frozen_secure_console_authentication_and_read_only_api(packaged_repo, t
     *((mode, outcome, code) for mode in ("owned", "terminal", "ci")
       for outcome, code in (("success", 0), ("error", 3))),
     ("prompt", "success", 0),
+    ("basic-retry", "success", 0),
+    ("token-retry", "success", 0),
     ("owned", "warnings", 0),
     ("owned", "corrupt", 2),
 ])
@@ -123,13 +126,15 @@ def test_real_console_pause_and_exit_codes(packaged_repo, tmp_path, mode, outcom
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert report["returncode"] == code, report
-    if mode == "prompt":
+    recovered = mode in ("basic-retry", "token-retry")
+    if mode == "prompt" or recovered:
         assert report["entered"], report
+        assert report["rejections"] == int(recovered)
     else:
         assert report["paused"] == (mode == "owned"), report
     assert report["published"] == (code == 0), report
-    assert report["warnings"] == (outcome == "warnings"), report
-    assert report["success"] == (outcome == "success"), report
+    assert report["warnings"] == (outcome == "warnings" or recovered), report
+    assert report["success"] == (outcome == "success" and not recovered), report
     assert report["api_error"] == (outcome == "error"), report
     assert not report["secret_leaked"]
     if outcome == "warnings":
@@ -141,15 +146,21 @@ def test_real_console_pause_and_exit_codes(packaged_repo, tmp_path, mode, outcom
             assert db.execute('SELECT IPN, "Library Ref", "Footprint Ref" FROM Resistors').fetchall() == [
                 ("SYNTHETIC-20", "Diode", "MiniMELF"),
             ]
-    if mode == "owned" and outcome == "success":
-        assert report["colored"] and report["progress"], report
+    if mode in ("owned", "basic-retry") and outcome == "success":
+        assert report["progress"] and report["first_wait"] and report["next_wait"], report
+        assert report["colored"] is (mode == "owned"), report
     log, = (tool / "logs").glob("*.log")
     contents = log.read_text(encoding="utf-8")
-    assert f"Exit code: {code}." in contents and "\x1b" not in contents and "###" not in contents
+    assert re.search(rf"^Exit code: +{code}$", contents, re.MULTILINE) and "\x1b" not in contents and "###" not in contents
+    assert "ALTIUM LIBRARY - INVENTREE SYNCHRONIZATION" in contents and "SYNCHRONIZATION SUMMARY" in contents
+    assert "Waiting for server response" not in contents and "Waiting for next page" not in contents
+    if recovered:
+        assert "Authentication attempt 1/3 failed." in contents and "Authentication successful." in contents
+        assert re.search(r"^Retries: +1$", contents, re.MULTILINE)
     if code == 0:
         assert "Indexed " in contents and "Diodes.SchLib" in contents and "Diodes.PcbLib" in contents
     if outcome == "warnings":
-        assert "Model name case mismatch" in contents and "Canonical name(s): 'MiniMELF'" in contents
+        assert "model name case mismatch" in contents and re.search(r"Canonical name: +MiniMELF", contents)
     if outcome == "corrupt":
         assert "Library parsing failures" in contents and "Unsupported file format" in contents
 

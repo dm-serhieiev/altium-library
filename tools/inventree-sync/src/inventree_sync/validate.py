@@ -35,6 +35,10 @@ class SchemaError(ExportValidationError):
 class ModelReferenceError(ExportValidationError):
     """An Altium model reference violates the library naming contract."""
 
+    def __init__(self, reason: str, *, context: str | None = None):
+        self.reason = reason
+        super().__init__(f"{context}: {reason}" if context else reason)
+
 
 def validate_part_pk(pk: int, context: str) -> None:
     if type(pk) is not int or pk <= 0:
@@ -52,19 +56,19 @@ def validate_column_name(name: str) -> None:
 
 
 def validate_columns(columns: tuple[ColumnDefinition, ...], context: str) -> None:
-    for _, message in column_problems(columns, context):
+    for _, message, _ in column_problems(columns, context):
         raise SchemaError(message)
 
 
 def column_problems(columns: tuple[ColumnDefinition, ...], context: str):
-    """Return the source template IDs and description for each invalid column."""
+    """Return source template IDs and full and report descriptions for each invalid column."""
     seen: dict[str, ColumnDefinition] = {}
     for column in columns:
         source = f"template pk={column.template_pk}" if column.template_pk is not None else "technical column"
         try:
             validate_column_name(column.name)
         except SchemaError as exc:
-            yield (column.template_pk,), f"{context}, {source}: {exc}"
+            yield (column.template_pk,), f"{context}, {source}: {exc}", str(exc)
             continue
         key = column.name.casefold()
         if key in seen:
@@ -73,6 +77,8 @@ def column_problems(columns: tuple[ColumnDefinition, ...], context: str):
             yield (column.template_pk, previous.template_pk), (
                 f"{context}: column {column.name!r} ({source}) conflicts with "
                 f"{previous.name!r} ({origin})"
+            ), f"Column {column.name!r} conflicts with {previous.name!r}" + (
+                " (technical field)." if previous.template_pk is None else " (another template)."
             )
         seen[key] = column
 

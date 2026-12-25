@@ -76,7 +76,7 @@ def schemas_for_groups(
             ColumnDefinition(dataset.templates[pk].name, pk) for pk in sorted(template_pks)
             if dataset.templates[pk].name not in EXCLUDED_EXPORT_PARAMETERS
         )
-        for affected, message in column_problems(columns, context):
+        for affected, message, reason in column_problems(columns, context):
             if issues is None:
                 raise SchemaError(message)
             for part in parts:
@@ -84,7 +84,9 @@ def schemas_for_groups(
                     if pk in dataset.parameters[part.pk]:
                         issues.append(ValidationIssue(
                             part, dataset.tree.full_path(category_pk), "Invalid or conflicting columns",
-                            message, dataset.templates[pk].name,
+                            message, dataset.templates[pk].name, template_pks=tuple(
+                                item for item in affected if item is not None
+                            ), report_reason=reason,
                         ))
                         break
         schemas.append(TableSchema(category_pk, category.name, dataset.tree.full_path(category_pk), columns))

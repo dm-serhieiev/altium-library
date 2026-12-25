@@ -126,11 +126,11 @@ def _read_index(path: Path, filename: Path, kind: ModelKind, note: Callable[[str
         raise LibraryParsingError(f"{path}: {type(exc).__name__}: {str(exc)[:240]}") from None
     finally:
         for message in diagnostics.messages:
-            note(f"Altium parser diagnostic for {path}: {message}")
+            note(f'Altium parser diagnostic for "{path}": {message}')
     by_case = defaultdict(list)
     for name in sorted(names):
         by_case[name.casefold()].append(name)
-    note(f"Indexed {len(names)} {kind} models in {path}")
+    note(f'Indexed {len(names)} {kind} models in "{path}"')
     return ModelIndex(path, names, MappingProxyType({key: tuple(values) for key, values in by_case.items()}))
 
 

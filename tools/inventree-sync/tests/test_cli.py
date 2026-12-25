@@ -30,6 +30,7 @@ def interactive_auth(monkeypatch, runtime_auth, export_config):
 def source_dataset(monkeypatch, export_dataset):
     def retrieved(config, *, events, **kwargs):
         dataset = retrieval.return_value
+        events.authenticated()
         events.categories(dataset.tree.full_path(dataset.root_category_pk), dataset.root_category_pk,
                           len(dataset.tree.categories), len(dataset.scope_category_pks))
         return dataset
@@ -67,7 +68,7 @@ def test_read_only_commands_without_modifying_files(export_config, source_datase
     if command == "validate":
         assert all(text in result.out for text in (
             "Validation completed successfully", "1 database table prepared", "Components: 2",
-            "Symbol libraries:      1", "Footprint libraries:   1", "Schema and records verified",
+            "Symbol libraries: 1", "Footprint libraries: 1", "Schema and records verified",
             "Exact Altium model names verified", "No database files modified",
         ))
     else:
@@ -150,7 +151,7 @@ def test_invalid_source_does_not_modify_destination(export_config, source_datase
     source_dataset.return_value = replace(export_dataset, parameters={20: parameters, 21: invalid})
     assert main([command]) == 2
     assert "Component validation failed" in capsys.readouterr().err
-    assert "Part pk=20" in next((export_config.parent / "logs").glob("*.log")).read_text(encoding="utf-8")
+    assert re.search(r"Part PK: +20", next((export_config.parent / "logs").glob("*.log")).read_text(encoding="utf-8"))
     assert destination.read_bytes() == b"previous"
     assert [p.name for p in destination.parent.iterdir()] == [destination.name]
 
@@ -288,7 +289,8 @@ def test_default_discovery_and_single_credential_prompt(export_config, source_da
 def test_unavailable_interactive_input_fails_safely(export_config, source_dataset, monkeypatch, capsys, failure):
     monkeypatch.setattr("builtins.input", Mock(side_effect=failure))
     assert main(["inspect"]) == 2
-    assert "interactive credential input" in capsys.readouterr().err
+    reason = "cancelled" if failure is KeyboardInterrupt else "interactive credential input"
+    assert reason in capsys.readouterr().err
     source_dataset.assert_not_called()
 
 
@@ -371,7 +373,7 @@ def test_api_failure_code_survives_unavailable_snapshot_stat(export_config, sour
     assert "API error" in error and "remains available" not in error
 
 
-@pytest.mark.parametrize("command,stages", [("inspect", 3), ("validate", 6), ("sync", 7)])
+@pytest.mark.parametrize("command,stages", [("inspect", 4), ("validate", 7), ("sync", 8)])
 def test_command_layout_and_log(export_config, source_dataset, runtime_auth, capsys, command, stages):
     from inventree_sync.reporting import Stage
 
@@ -384,11 +386,13 @@ def test_command_layout_and_log(export_config, source_dataset, runtime_auth, cap
         assert heading.startswith(tuple(Stage)[i].value)
     path, = (export_config.parent / "logs").glob("*.log")
     log = path.read_text(encoding="utf-8")
-    assert f"\n\n    Log: {path}\n" in result.out and str(export_config) in log
+    assert f"\n\n    Log: {path}\n" in result.out
+    assert re.search(r"^Configuration: +config\.toml$", log, re.MULTILINE)
+    assert str(export_config) not in log and log.count(str(export_config.parent)) == 1
     assert ("Database size:" in result.out) == (command == "sync")
-    assert log.count("duration:") == stages and f"started ({command})" in log
+    assert log.count("duration:") == stages and re.search(rf"Command: +{command}", log)
     assert runtime_auth.password not in log and runtime_auth.username not in log
-    assert "Elapsed time:" in log and "Exit code: 0" in log
+    assert "Elapsed time" in log and re.search(r"^Exit code: +0$", log, re.MULTILINE)
 
 
 @pytest.mark.parametrize("mode", ["environment", "interactive", "missing", "invalid", "blank", "cancel"])
@@ -402,14 +406,16 @@ def test_token_acquisition(export_config, monkeypatch, runtime_token, capsys, mo
     if mode == "invalid":
         monkeypatch.setenv("SYNC_TEST_TOKEN", runtime_token + "\r\n")
     monkeypatch.setattr("inventree_sync.cli.interactive", lambda: mode != "missing")
-    prompt = Mock(return_value=runtime_token if mode != "blank" else "  ")
+    prompt = Mock(return_value=runtime_token)
+    if mode == "blank":
+        prompt.side_effect = ["  ", EOFError()]
     if mode == "cancel":
         prompt.side_effect = EOFError
     monkeypatch.setattr("inventree_sync.cli.getpass.getpass", prompt)
     monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError))
-    success = mode in ("environment", "interactive")
+    success = mode in ("environment", "interactive", "invalid")
     assert main(["inspect", "--verbose"]) == (0 if success else 2)
-    assert prompt.call_count == int(mode in ("interactive", "blank", "cancel"))
+    assert prompt.call_count == (2 if mode == "blank" else int(mode in ("interactive", "invalid", "cancel")))
     if success:
         assert source_dataset.call_args.kwargs["auth"] is None
         assert source_dataset.call_args.kwargs["token"] == runtime_token
@@ -438,9 +444,10 @@ def test_api570_headers_retry_and_authenticated_order(export_config, fixture_rec
     result = capsys.readouterr()
     log = next((export_config.parent / "logs").glob("*.log")).read_text(encoding="utf-8")
     assert session.get.call_count == 4
-    assert log.index("category/ page 1") < log.index("Authentication successful") < log.index("[3/3]")
+    assert (log.index("Authentication successful") < log.index("[3/4] Retrieving categories")
+            < log.index("category/ page 1") < log.index("[4/4] Retrieving components"))
     for text in (log, result.out):
-        assert text.count("InvenTree version: 1.7.3") == text.count("InvenTree API version: 570") == 1
+        assert len(re.findall(r"InvenTree version *: 1.7.3", text)) == len(re.findall(r"API version *: 570", text)) == 1
         assert "page 1: 1 / 2 components" in text and "page 2: 2 / 2 components" in text
         assert "HTTP 503. Retry 1" in text
 
@@ -472,9 +479,10 @@ def test_aggregated_issues_no_publication(export_config, monkeypatch, capsys, ru
     assert re.search(r"Warnings:\s+5", result.err)
     assert result.out.count("Previous stage failed.") == 3
     assert "Part pk=" not in result.err and "Database size" not in result.err
-    for marker in ("Part pk=20", "Part pk=21", "Altium Symbol", "Altium Footprint",
-                   "Resistance", "5 V", "Missing IPNs", "Ω", "Exit code: 2"):
+    for marker in ("Part PK", "Altium Symbol", "Altium Footprint",
+                   "Resistance", "5 V", "Missing IPNs", "Ω"):
         assert marker in log
+    assert re.search(r"Status: +FATAL", log) and re.search(r"^Exit code: +2$", log, re.MULTILINE)
     assert "\n[INFO] forged" not in log and "\x1b" not in log
     assert runtime_auth.password not in log + result.out + result.err
 
@@ -504,7 +512,7 @@ def test_stage_failure_during_verification(export_config, source_dataset, monkey
     monkeypatch.setattr("inventree_sync.sqlite._verify_database", Mock(side_effect=DatabaseError("invalid snapshot")))
     assert main([]) == 4
     result = capsys.readouterr()
-    assert "[6/7] Verifying" in result.out and result.out.count("Previous stage failed.") == 1
+    assert "[7/8] Verifying" in result.out and result.out.count("Previous stage failed.") == 1
     assert "integrity check passed" not in result.out and "Database size" not in result.err
     assert not load_config(export_config).sync.output.exists()
 
@@ -574,15 +582,15 @@ def test_exclusions_report_and_replace_only_eligible_data(
     assert result.err == ""
     out = result.out
     action = "Synchronization" if command == "sync" else "Validation"
-    assert f"[WARNING] {action} completed with warnings." in out
+    assert f"[WARNING]  {action} completed with warnings." in out
     assert "completed successfully." not in out and "[ERROR]" not in out
-    assert out.index("[4/") < out.index("Components excluded from export: 4") < out.index("[5/")
+    assert out.index("[5/") < out.index("Components excluded from export: 4") < out.index("[6/")
     assert "    [WARNING]  Categories excluded from export: 2." in out
     assert "Connectors, Switches" in out
     assert all(text in out for text in ("Invalid model references: 2", "Missing library files: 3",
                                        "Missing Altium parameters: 2"))
     assert "Part pk=" not in out and "TEST-22" not in out and "Unknown.PcbLib" not in out
-    summary = out.split(f"[WARNING] {action} completed with warnings.")[-1]
+    summary = out.split(f"[WARNING]  {action} completed with warnings.")[-1]
     for label, count in {
         "Retrieved components": 5, "Exported components" if command == "sync" else "Exportable components": 1,
         "Skipped components": 4, "Database tables": 1, "Skipped categories": 2,
@@ -592,18 +600,24 @@ def test_exclusions_report_and_replace_only_eligible_data(
     path, = set(logs.glob("*.log")) - previous
     assert str(path) in summary
     log = path.read_text(encoding="utf-8")
-    assert log.count("[WARNING] Component excluded from export.") == 7
-    assert log.count("[WARNING] Category excluded from export.") == 2
-    for expected in ("Part pk=20", "IPN='TEST-22'", "Part pk=23", "Part pk=24",
-                     "parameter='Altium Symbol'", "parameter='Altium Footprint'", "value='Missing:Resistor'",
-                     "value='   '", "bad reference", "missing parameter assignment",
+    execution, report = log.split("COMPONENT VALIDATION REPORT", 1)
+    components, categories = report.split("EXCLUDED CATEGORIES", 1)
+    assert "TEST-22" not in execution and "Unknown.PcbLib" not in execution
+    assert components.count("Part PK") == 4 and components.count("Issue ") == 7
+    assert categories.count("Category PK") == 2
+    assert re.findall(r"Part PK: +(\d+)", components) == ["22", "23", "20", "24"]
+    for expected in ("TEST-22", "Altium Symbol", "Altium Footprint", "Missing:Resistor",
+                     "bad reference", "Missing Altium Symbol assignment",
                      str(library_layout.symbols_dir / "Missing.SchLib"),
                      str(library_layout.footprints_dir / "Unknown.PcbLib"),
-                     "name='Connectors' path='Components / Connectors', source components: 2",
-                     "name='Switches' path='Components / Switches', source components: 1",
-                     "All components were excluded.", "Exit code: 0."):
+                     "Components / Connectors", "Components / Switches",
+                     "All components in this category were excluded."):
         assert expected in log
-    assert "Empty Leaf" not in log and "Part pk=21" not in log
+    assert "Empty Leaf" not in log and "Empty Altium Symbol reference" in components
+    assert "Malformed Altium Symbol reference" in components
+    assert components.count("Required format:") == 4
+    assert "Template PK" not in components and "Parameter PK" not in components
+    assert components.count("Assigned value:") == 5
     assert list(destination.parent.iterdir()) == [destination]
     if command == "validate":
         assert "1 component record written." in out and "Schema and records verified" in out
@@ -677,7 +691,7 @@ def test_exclusion_log_sanitizes_untrusted_model_values(
     assert main(["--verbose", "sync"]) == 0
     result = capsys.readouterr()
     text = next((export_config.parent / "logs").glob("*.log")).read_text(encoding="utf-8")
-    assert "[WARNING] Component excluded from export." in text
+    assert "COMPONENT VALIDATION REPORT" in text and re.search(r"Status: +EXCLUDED", text)
     assert "[redacted]" in text
     for unsafe in ("private@", "token=hidden", runtime_auth.password, "\n[OK] forged", "\x1b"):
         assert unsafe not in text + result.out + result.err
@@ -725,10 +739,12 @@ def test_missing_model_issues_and_case_mismatch(
     assert {path.name for path, _ in library_reader.reads} == {"Passives.SchLib", "Resistors.PcbLib"}
     assert len(library_reader.reads) == 2
     entries = "\n".join(file.read_text(encoding="utf-8") for file in (export_config.parent / "logs").glob("*.log"))
-    assert "Symbol 'AbsentSymbol'" in entries and "Footprint 'AbsentFootprint'" in entries
-    assert "Symbol 'RESISTOR'" in entries and "Canonical name(s): 'Resistor'" in entries
-    assert "Components / Connectors" in entries and "value='Passives:RESISTOR'" in entries
-    assert "Resistors.PcbLib" in entries and "Part pk=20" in entries
+    assert "Expected model:" not in entries
+    assert "Altium Symbol not found in library" in entries and "Altium Footprint not found in library" in entries
+    assert "Passives:AbsentSymbol" in entries and "Resistors:AbsentFootprint" in entries
+    assert re.search(r"Canonical name: +Resistor", entries)
+    assert "Components / Connectors" in entries and "Passives:RESISTOR" in entries
+    assert "Resistors.PcbLib" in entries and re.search(r"Part PK: +20", entries)
     if command == "sync":
         with closing(sqlite3.connect(output.as_uri() + "?mode=ro", uri=True)) as db:
             assert db.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").fetchall() == [
@@ -773,7 +789,7 @@ def test_library_failure_preserves_existing_snapshot(
     assert destination.read_bytes() == before
     assert set(destination.parent.iterdir()) == {destination}
     logs = "\n".join(file.read_text(encoding="utf-8") for file in (export_config.parent / "logs").glob("*.log"))
-    assert "Resistors.PcbLib" in logs and "Part pk=20" in logs
+    assert "Resistors.PcbLib" in logs and re.search(r"Part PK: +20", logs)
 
 
 def test_no_eligible_parts_when_all_exact_models_are_missing(
@@ -789,3 +805,17 @@ def test_no_eligible_parts_when_all_exact_models_are_missing(
     assert "No eligible components remain" in report.err
     assert "Missing footprints: 2" in report.out
     assert destination.read_bytes() == before
+
+
+def test_interruption_keeps_collected_validation_details(
+    export_config, source_dataset, export_dataset, monkeypatch, capsys,
+):
+    parameters = dict(export_dataset.parameters)
+    parameters[20] = {key: value for key, value in parameters[20].items() if key != 10}
+    source_dataset.return_value = replace(export_dataset, parameters=parameters)
+    monkeypatch.setattr("inventree_sync.cli.Reporter.progress", Mock(side_effect=KeyboardInterrupt))
+    assert main(["sync"]) == 2
+    assert "Operation cancelled." in capsys.readouterr().err
+    log = next((export_config.parent / "logs").glob("*.log")).read_text(encoding="utf-8")
+    assert re.search(r"Part PK: +20", log) and "Missing Altium parameters" in log
+    assert "No replacement performed" in log and "Operation cancelled." in log

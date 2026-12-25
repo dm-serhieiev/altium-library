@@ -12,15 +12,16 @@ import warnings
 from requests.auth import HTTPBasicAuth
 
 from .adapters import AdapterError
-from .api import APIError
+from .api import APIError, AuthenticationError, CredentialRejected, validate_basic, validate_basic_username
 from .categories import CategoryError
 from .config import (
-    ConfigError, InvenTreeSettings, check_token, configuration_directory, load_config, require_export_settings,
+    Config, ConfigError, InvenTreeSettings, check_token, configuration_directory, load_config, require_export_settings,
 )
 from .reporting import Reporter, Stage, interactive
-from .retrieval import DatasetError, retrieve_dataset
+from .retrieval import DatasetError, PreparedDataset, retrieve_dataset
 from .sqlite import DatabaseError, Publication, validate_sqlite_tables, write_sqlite_database
 from .library_index import LibraryIndexes
+from .log_format import Field
 from .transform import LibraryLayout, prepare_tables
 from .validate import ComponentErrors, ExportValidationError
 
@@ -37,53 +38,82 @@ def _hidden(prompt: str) -> str:
         return getpass.getpass(prompt)
 
 
-def _credentials(settings: InvenTreeSettings, report: Reporter) -> tuple[HTTPBasicAuth | None, str | None]:
-    try:
-        if settings.auth == "token":
-            value = os.environ.get(settings.token_env)
-            if value is None:
-                if not interactive():
+_AUTH_ATTEMPTS = 3
+
+
+def _credentials(
+    settings: InvenTreeSettings, report: Reporter, username: str | None, *, replacement: bool,
+) -> tuple[HTTPBasicAuth | None, str | None]:
+    can_prompt = interactive()
+    env_token = os.environ.get(settings.token_env) if settings.auth == "token" and not replacement else None
+    while True:
+        try:
+            if settings.auth == "token":
+                if env_token is None and not can_prompt:
                     raise ConfigError(f"Set the {settings.token_env} environment variable for non-interactive token authentication.")
-                value = _hidden("    API token: ")
-            token = check_token(value)
-            report.secrets = (token, repr(token)[1:-1])
-            return None, token
-        username = input("    Username:  ")
-        if not username.strip() or ":" in username:
-            raise ConfigError("Username must be nonempty and must not contain a colon")
-        password = _hidden("    Password:  ")
-        if not password.strip():
-            raise ConfigError("Password must not be blank")
-        encoded = base64.b64encode(f"{username}:{password}".encode("latin-1")).decode("ascii")
-        report.secrets = (encoded, password, repr(password)[1:-1])
-        return HTTPBasicAuth(username, password), None
-    except UnicodeError:
-        raise ConfigError("Credentials cannot be encoded by Requests HTTPBasicAuth") from None
-    except (EOFError, OSError, KeyboardInterrupt, getpass.GetPassWarning):
-        raise ConfigError("Secure interactive credential input is unavailable or cancelled. Run from an interactive console.") from None
+                value = env_token if env_token is not None else _hidden("    API token: ")
+                report.remember_secret(value)
+                return None, check_token(value)
+            default = f" [{report.clean(username)}]" if username is not None else ""
+            entered = input(f"    Username{default}:  ")
+            name = username if entered == "" and username is not None else entered
+            validate_basic_username(name)
+            password = _hidden("    Password:  ")
+            report.remember_secret(password)
+            auth = HTTPBasicAuth(name, password)
+            validate_basic(auth)
+            report.remember_secret(base64.b64encode(f"{name}:{password}".encode("latin-1")).decode("ascii"))
+            return auth, None
+        except ConfigError as exc:
+            if not can_prompt:
+                raise
+            report.status("WARNING", str(exc))
+            env_token = None
+        except KeyboardInterrupt:
+            raise ConfigError("Credential input cancelled.") from None
+        except (EOFError, OSError, getpass.GetPassWarning):
+            raise ConfigError("Secure interactive credential input is unavailable. Run from an interactive console.") from None
+
+
+def _retrieve(config: Config, report: Reporter, *, for_export: bool) -> PreparedDataset:
+    username = None
+    for attempt in range(1, _AUTH_ATTEMPTS + 1):
+        auth, token = _credentials(config.inventree, report, username, replacement=attempt > 1)
+        if auth is not None:
+            username = auth.username
+        report.authentication_attempts = attempt
+        try:
+            # Each call creates and closes a separate HTTP session.
+            return retrieve_dataset(config, auth=auth, token=token, events=report, for_export=for_export)
+        except CredentialRejected as exc:
+            if not exc.initial or not interactive():
+                raise
+            if attempt == 1:
+                report.connected()
+            report.status("WARNING", f"Authentication attempt {attempt}/{_AUTH_ATTEMPTS} failed.",
+                          exc.reason, f"HTTP {exc.status}.")
+            if attempt == _AUTH_ATTEMPTS:
+                raise AuthenticationError("Maximum authentication attempts reached.") from None
+    raise AssertionError("Credential loop exhausted unexpectedly")
 
 
 def _validation_report(report: Reporter, exc: ComponentErrors) -> None:
     report.status("INFO", f"{exc.total} components processed.")
     report.exclusions(exc.exclusions)
+    report.fatal_issues = exc.fatal_issues
     report.validation_issues = len(exc.issues)
     if not exc.fatal_issues:
-        report.status("ERROR", "No eligible components remain in the selected scope.")
+        report.failure = ("No eligible components remain in the selected scope.",)
+        report.status("ERROR", report.failure[0])
         return
     counts = Counter(issue.kind for issue in exc.fatal_issues)
     summary = {
         "Valid components": exc.total - len(exc.affected), "Invalid components": len(exc.affected),
         "Validation issues": len(exc.issues), **counts,
     }
-    width = max(map(len, summary)) + 3
-    report.status("ERROR", "Component validation failed.",
-                  *(f"{key + ':':<{width}}{value}" for key, value in summary.items()), count=len(exc.fatal_issues))
-    for issue in exc.fatal_issues:
-        report.validation_details(f"{issue.kind} | {issue.describe()} | {issue.suggestion or 'Correct the source record.'}")
-    if report.log.stream:
-        report.status("INFO", "See log file for component details.")
-    else:
-        report.status("WARNING", "Complete component details could not be logged.", exc.fatal_issues[0].describe())
+    report.status("ERROR", "Component validation failed.", count=len(exc.fatal_issues),
+                  fields=tuple(Field(key, value) for key, value in summary.items()))
+    report.failure = ("Component validation failed.",)
 
 
 def _offline_snapshot(path: Path) -> bool:
@@ -111,9 +141,13 @@ def _offline_snapshot(path: Path) -> bool:
         return False
 
 
-def _failure(report: Reporter, exc: Exception) -> int:
+def _failure(report: Reporter, exc: BaseException) -> int:
     if isinstance(exc, ComponentErrors):
         _validation_report(report, exc)
+        return 2
+    if isinstance(exc, KeyboardInterrupt):
+        report.failure = ("Operation cancelled.",)
+        report.status("ERROR", report.failure[0])
         return 2
     if isinstance(exc, ConfigError):
         code, label = 2, "Configuration error"
@@ -124,10 +158,14 @@ def _failure(report: Reporter, exc: Exception) -> int:
     elif isinstance(exc, DatabaseError):
         code, label = 4, "Database error"
     else:
-        report.status("ERROR", f"Unexpected failure. {report.command} did not complete.")
+        report.failure = (f"Unexpected failure. {report.command} did not complete.",)
+        report.status("ERROR", report.failure[0])
         return 1
+    if report.current == Stage.CATEGORIES:
+        label = f"Category retrieval failed. {label}"
     lines = str(exc).split("\n") if isinstance(exc, (ConfigError, APIError)) else [str(exc)]
-    report.status("ERROR", f"{label}: {lines[0]}", *lines[1:])
+    report.failure = (f"{label}: {lines[0]}", *lines[1:])
+    report.status("ERROR", *report.failure)
     return code
 
 
@@ -144,26 +182,23 @@ def main(argv: list[str] | None = None) -> int:
     destination: Path | None = None
     publication: Publication | None = None
     code = 0
+    publication_uncertain = False
     try:
         report.stage(Stage.CONFIG)
-        source = directory / "config.toml"
-        report.note(f"Configuration: {source}")
-        config = load_config(source)
+        config = load_config(report.configuration)
+        parsed = urlsplit(config.inventree.base_url)
+        # Only display the origin, never a request or pagination URL.
+        server = f"{parsed.scheme}://{parsed.netloc}/"
+        report.session(server, config.inventree.auth, config.sync.output if config.sync else None)
         if args.command != "inspect":
             sync, libraries = require_export_settings(config)
             if args.command == "sync":
                 destination = sync.output
-        if config.sync:
-            report.note(f"Database: {config.sync.output}")
         report.status("OK", "Configuration loaded and validated.")
 
-        report.stage(Stage.CATEGORIES)
-        parsed = urlsplit(config.inventree.base_url)
-        # A deployment path may be private. Never print a request or pagination URL.
-        server = f"{parsed.scheme}://{parsed.netloc}" + ("/" if parsed.path else "")
+        report.stage(Stage.CONNECT)
         report.server(server, config.inventree.auth)
-        auth, token = _credentials(config.inventree, report)
-        dataset = retrieve_dataset(config, auth=auth, token=token, events=report, for_export=args.command != "inspect")
+        dataset = _retrieve(config, report, for_export=args.command != "inspect")
         report.retrieved = len(dataset.parts)
         report.status("OK", "Component data retrieved.", f"Components: {len(dataset.parts)}",
                       f"Populated leaf categories: {len(dataset.groups)}")
@@ -177,15 +212,15 @@ def main(argv: list[str] | None = None) -> int:
             report.status("INFO", "Indexing referenced Altium libraries and validating model names.")
             libraries = LibraryIndexes(note=report.note)
             try:
-                prepared = prepare_tables(dataset, layout, progress=report.progress, library_indexes=libraries)
+                prepared = prepare_tables(dataset, layout, progress=report.progress, library_indexes=libraries,
+                                          interrupted=report.interrupted_diagnostics)
             finally:
                 symbol_libraries, symbols = libraries.counts("symbol")
                 footprint_libraries, footprints = libraries.counts("footprint")
-                report.status("INFO", "Altium library indexing results.",
-                              f"{'Symbol libraries:':<23}{symbol_libraries}",
-                              f"{'Footprint libraries:':<23}{footprint_libraries}",
-                              f"{'Symbols indexed:':<23}{symbols}",
-                              f"{'Footprints indexed:':<23}{footprints}")
+                report.status("INFO", "Altium library indexing results.", fields=(
+                    Field("Symbol libraries", symbol_libraries), Field("Footprint libraries", footprint_libraries),
+                    Field("Symbols indexed", symbols), Field("Footprints indexed", footprints),
+                ))
             stats["Exportable components"] = sum(len(table.rows) for table in prepared.tables)
             report.exclusions(prepared.exclusions)
             report.status("OK", "Component identifiers validated.")
@@ -201,8 +236,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 publication = write_sqlite_database(prepared, sync.output, events=report)
                 message = "Existing database replaced successfully." if publication.replaced else "New database created successfully."
-                report.status("OK", message, f"Path: {destination}")
-    except Exception as exc:
+                report.status("OK", message, fields=(Field("Path", destination),))
+    except (Exception, KeyboardInterrupt) as exc:
+        publication_uncertain = isinstance(exc, KeyboardInterrupt) and report.current == Stage.PUBLISH and not publication
         if isinstance(exc, DatabaseError):
             publication = exc.publication
         if isinstance(exc, ComponentErrors):
@@ -218,6 +254,14 @@ def main(argv: list[str] | None = None) -> int:
     if publication:
         stats["Database tables"] = len(prepared.tables)
         stats["Database size"] = f"{publication.size / 1_000_000:.2f} MB"
-    offline = bool(code and destination and not publication and _offline_snapshot(destination))
-    report.finish(code, stats, offline=offline, published=publication is not None)
+    offline = bool(code and destination and not publication and not publication_uncertain and _offline_snapshot(destination))
+    snapshot = None
+    if publication:
+        snapshot = "Replaced previous snapshot" if publication.replaced else "Created snapshot"
+    elif publication_uncertain:
+        snapshot = "Interrupted during publication"
+    elif destination:
+        snapshot = "Previous snapshot preserved" if offline else "No replacement performed"
+    report.session()
+    report.finish(code, stats, offline=offline, published=publication is not None, snapshot=snapshot)
     return code

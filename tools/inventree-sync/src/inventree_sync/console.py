@@ -68,6 +68,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     finally:
         if pause:
             try:
+                print(flush=True)
                 input("Press Enter to close this window...")
             except (EOFError, OSError, KeyboardInterrupt):
                 pass  # Preserve the command's exit status.

@@ -55,15 +55,22 @@ def test_source_does_not_pause(owned_console, monkeypatch):
 
 @pytest.mark.parametrize("code", [0, 1, 2, 3, 4])
 @pytest.mark.parametrize("pause", [False, True])
-def test_exit_status_preserved(monkeypatch, code, pause):
+def test_exit_status_preserved(monkeypatch, capsys, code, pause):
+    def main(argv):
+        print("Command finished.")
+        return code
+
     monkeypatch.setattr(console, "should_pause", lambda: pause)
-    monkeypatch.setattr(console, "main", lambda argv: code)
-    prompt = Mock(return_value="")
+    monkeypatch.setattr(console, "main", main)
+    prompt = Mock(side_effect=lambda text: print(text, end=""))
     monkeypatch.setattr("builtins.input", prompt)
     assert console.run_cli([]) == code
     assert prompt.call_count == int(pause)
+    output = "Command finished.\n"
     if pause:
         prompt.assert_called_once_with("Press Enter to close this window...")
+        output += "\nPress Enter to close this window..."
+    assert capsys.readouterr().out == output
 
 
 @pytest.mark.parametrize("arguments,code", [(["--help"], 0), (["invalid"], 2), (["--config", "x"], 2)])

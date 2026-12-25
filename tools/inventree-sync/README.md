@@ -24,7 +24,7 @@ The application never writes to InvenTree or edits Altium/3D files. It does not 
 |---|---|
 | `cli.py` | Arguments, command orchestration, secure input and exit codes |
 | `console.py`, `src/run.py` | Frozen Windows console ownership and final pause |
-| `reporting.py`, `runlog.py` | Command-specific stages, counts, progress, sanitized console and per-run logging |
+| `reporting.py`, `runlog.py`, `log_format.py`, `validation_report.py` | Stage display, progress, UTF-8 logs and grouped validation reports |
 | `transport.py` | Per-client system certificate trust and safe exception classification |
 | `config.py` | Fixed configuration location, validation and path resolution |
 | `api.py` | Read-only HTTP, authentication, pagination, redirects and retries |
@@ -126,27 +126,169 @@ Use the server URL without the appended `/api/`; deployment subpaths are support
 | `inspect` | Retrieve and validate source structure/scope, then summarize | No SQLite output; not complete export validation |
 | `validate` | Retrieve, prepare and exercise the full SQLite export in memory | No database file, output directory or destination lock |
 
-Validation checks the actual SQLite engine's schema/size limits, not only Python rows. Commands prompt once in Basic mode. Help needs no configuration or authentication. Only actual commands create a log.
+Validation checks the actual SQLite engine's schema/size limits, not only Python rows. Help needs no configuration or authentication. Only actual commands create a log.
 
 ### Stages, progress and logs
 
-`sync` has seven numbered stages. Both `inspect` and `validate` start with the same three stages.
+`sync` runs eight stages. `inspect` stops after stage 4 and `validate` stops after stage 7.
 
-1. Load and validate configuration.
-2. Request credentials and retrieve the category hierarchy. Access is reported only after the category response and scope resolution succeed.
-3. Retrieve scoped Parts with nested parameters. `inspect` stops here.
-4. Validate source identifiers, both model references and ordinary fields. Report exclusions and prepare tables from eligible Parts.
-5. Generate SQLite. Disk publication retains the writer's separate in-memory preflight before staging.
-6. Verify integrity, schema and every value. `validate` performs steps 5 and 6 in memory and stops here.
-7. Publish by atomic replacement. Report creation or replacement from the destination state under the lock. Show size only after publication. A later cleanup failure retains exit code 4 and identifies the completed publication.
+1. **Loading configuration** checks settings and paths.
+2. **Connecting to InvenTree** establishes the connection, verifies TLS where applicable and authenticates on the first required category request. This stage includes credential retries and available version headers.
+3. **Retrieving categories** consumes that response, follows category pagination and resolves the configured root and scope. The category stage starts after the successful protected response. A connection failure marks it as skipped. Errors decoding or validating category data in this stage are reported as category retrieval failures.
+4. **Retrieving components** fetches scoped Parts with their nested parameters.
+5. **Preparing and validating data** validates identifiers, model references and parameter values and prepares eligible rows.
+6. **Generating SQLite snapshot** generates the snapshot. Disk publication retains a separate in-memory preflight before staging.
+7. **Verifying SQLite snapshot** checks integrity, schema and values. `validate` runs stages 6 and 7 in memory.
+8. **Publishing database** atomically replaces or creates the verified database. A later cleanup failure keeps exit code 4 and records the published database.
+
+The first category response serves both stages 2 and 3. This sequence adds no API requests. The log records durations for stages that ran.
+
+The application title and `Synchronization summary` use left-aligned cyan headings between `=` rules. Both rules use one column fewer than the startup terminal width. When the width is unavailable, the terminal-size fallback is 80 columns. The title wraps in narrow terminals. A blank line follows each heading. Summary statuses use the same label and message columns as stage statuses. The Explorer exit prompt has a blank line above it.
 
 Headings and [INFO] use cyan, [OK] green, [SKIP] gray, [WARNING] yellow and [ERROR] red. Details use light gray. Errors go to stderr. Dependent steps are marked skipped. `--no-color`, NO_COLOR or redirected output suppress color. `--verbose` adds paths, server version headers, pagination and exception types.
 
-A throttled, single-line progress display measures accepted component pages, processed Parts, inserted rows and verified tables. With a validated count it shows the fraction, rate and estimated time when space permits. Without a count it shows accepted components and elapsed time. A terminal success message follows the corresponding checks. Retries never advance counters. Redirected output, CI and non-interactive runs use occasional plain updates. Timing uses a monotonic clock.
+A throttled, single-line progress display measures accepted component pages, processed Parts, inserted rows and verified tables. With a validated count it shows the fraction, rate and estimated time when space permits. Without a count it shows accepted components and elapsed time. A terminal success message follows the corresponding checks. Retries never advance counters. During a category or component HTTP request, a throttled ASCII spinner displays the monotonic waiting time. On later pages the line retains the accepted count and percentage when known. The animation worker stops before the next status or credential prompt, including on failure and cancellation. Redirected output, CI and non-interactive runs receive occasional plain-text waiting and progress messages. `--no-color` controls colors independently of the spinner.
 
-Every command opens a unique UTF-8 log such as `tools/logs/inventree-sync_2026-12-18_15-42-10.log` beside the configuration, even on configuration failure. Exclusive creation adds a numeric suffix on collision. Records include timestamps, severity, application and available server versions, command, paths, server origin and auth mode, page counts, retries, stage durations, diagnostics, totals and exit code. ANSI codes, progress frames, credentials, request objects, response bodies and headers containing secrets stay out. Treat component diagnostics as internal data.
+Every command opens a unique UTF-8 log in `tools/logs/` next to the configuration, including runs that fail to load it. Exclusive creation handles simultaneous runs. The header gives the application version, start date and timezone, command, repository root, configured paths and available connection settings. The standard installation derives the root from the parent of the `tools` directory. Files inside that root use relative paths. Files outside it keep absolute paths.
 
-Retention keeps the 20 newest completed logs by modification time. Only regular, single-link files with matching filenames and start and completion records qualify. Active or interrupted runs and unrelated files are left alone. File identity is rechecked before removal. Logging failures issue a warning and leave the database workflow in control of the exit code. The final summary gives the actual log path when available.
+Logs are plain text with a preferred width of 100 columns and four-space indentation. Major headings use `=` and subsections use `-`. Field labels end immediately with a colon. The session header, excluded categories and summary use aligned value columns with padding after the colon. Execution events use local `[HH:MM:SS]` timestamps and an aligned status column. The log records the date and offset again when either changes. Subordinate `Label: value` fields use a single space after the colon and start beneath the event message. Each stage begins after a blank line. The first available InvenTree and API versions are shown once.
+
+Search the `COMPONENT VALIDATION REPORT` by IPN in `Component` or by `Part PK`. All issues for a Part appear together under its category. A category heading shows the leaf name and full path between `-` rules. Rows of `.` separate components within the category. The preferred widths are 100 columns for the report, 92 for categories, 84 for components, 76 for issue headings and 68 for details. Each nested level has four additional columns of margin on each side. Values align within their field group. Ordinary text wraps at word boundaries with continuations aligned under the value. Category paths wrap at ` / ` boundaries when a segment fits. Long IPNs, file paths and CAD references stay intact on continuation lines and may exceed the preferred width.
+
+Issue headings identify the affected Altium parameter and failure. The details include the assigned value, library file, required format, canonical spelling or corrective guidance where applicable. `Expected model` appears when it cannot be determined from the assigned value. The component block includes the Part PK. `FATAL` identifies blocking errors and `EXCLUDED` identifies recoverable exclusions. The `EXCLUDED CATEGORIES` section gives category paths, PKs and counts. The synchronization summary groups component, database, validation, authentication and execution statistics. Secrets, ANSI sequences and animation frames stay out of the log.
+
+Retention keeps the 20 newest completed logs by modification time. Only regular, single-link files with matching filenames and recognized headers and footers qualify. Retention also recognizes completed logs in the earlier layouts. Active or interrupted runs and unrelated files are left alone. File identity is rechecked before removal. Logging failures issue a warning and leave the database workflow in control of the exit code. The final summary gives the actual log path when available.
+
+#### Example log
+
+This excerpt uses synthetic components and shows selected execution events.
+
+```text
+====================================================================================================
+ALTIUM LIBRARY - INVENTREE SYNCHRONIZATION
+====================================================================================================
+
+Application:                  inventree-sync 0.1.0
+Started:                      2026-12-25 16:13:34 +02:00
+Command:                      sync
+Repository root:              C:\Work\altium-library
+Server:                       https://inventree.example.com/
+Authentication:               Username/password
+Configuration:                tools\config.toml
+Database:                     database\components.sqlite
+
+====================================================================================================
+EXECUTION LOG
+====================================================================================================
+
+[16:13:36] [OK]      Categories retrieved.
+                     Root category: Electronic Components
+                     Root category PK: 1
+                     Categories retrieved: 36
+                     Categories in scope: 36
+
+[16:13:45] [OK]      Component data retrieved.
+                     Components: 5066
+                     Populated leaf categories: 6
+
+[16:13:46] [WARNING] Components excluded from export: 2.
+                     Missing library files: 1
+                     Missing footprints: 1
+                     Missing Altium parameters: 1
+
+====================================================================================================
+COMPONENT VALIDATION REPORT
+====================================================================================================
+
+    --------------------------------------------------------------------------------------------
+    CATEGORY: RF ICs
+    (Electronic Components / Active Components / Integrated Circuits / RF ICs)
+    --------------------------------------------------------------------------------------------
+
+        Component:  IC-RF-CMX7364Q1
+        Part PK:    2449
+        Status:     EXCLUDED
+        Issues:     2
+
+            Issue 1: Altium Symbol library not found
+                Assigned value:      RF:CMX7364Q1
+                Library file:        symbols\RF.SchLib
+                Recommended action:  Check the library directory and the assigned
+                                     library basename.
+
+            Issue 2: Altium Footprint not found in library
+                Assigned value:  QFP_Packages:LQFP-64
+                Library file:    footprints\QFP_Packages.PcbLib
+
+        ....................................................................................
+
+        Component:  IC-RF-CMX994GQ4
+        Part PK:    2450
+        Status:     EXCLUDED
+        Issues:     1
+
+            Issue 1: Empty Altium Symbol reference
+                Required format:  Library:Model
+
+
+====================================================================================================
+EXCLUDED CATEGORIES
+====================================================================================================
+
+Category:                     RF ICs
+Category path:                Electronic Components / Active Components / Integrated Circuits /
+                              RF ICs
+Category PK:                  7
+Source components:            2
+Eligible components:          0
+Excluded components:          2
+Reason:                       All components in this category were excluded. No table was created.
+
+
+====================================================================================================
+SYNCHRONIZATION SUMMARY
+====================================================================================================
+
+Result:                       SUCCESS WITH WARNINGS
+Database publication:         Replaced previous snapshot
+
+Components
+----------------------------------------------------------------------------------------------------
+Retrieved:                    5066
+Exported:                     5064
+Excluded:                     2
+
+Database
+----------------------------------------------------------------------------------------------------
+Tables created:               5
+Categories excluded:          1
+Database size:                0.92 MB
+
+Validation
+----------------------------------------------------------------------------------------------------
+Affected components:          2
+Total issues:                 3
+
+    Exclusion reasons
+    Missing Altium parameters:    1
+    Missing footprints:           1
+    Missing library files:        1
+
+Authentication
+----------------------------------------------------------------------------------------------------
+Attempts:                     1
+Retries:                      0
+
+Execution
+----------------------------------------------------------------------------------------------------
+HTTP retries:                 0
+Warnings:                     4
+Errors:                       0
+Elapsed time:                 24.7 s
+Exit code:                    0
+
+====================================================================================================
+```
 
 ## InvenTree API and authentication
 
@@ -163,9 +305,13 @@ The retrieval contract covers **InvenTree 1.5.6 / API 530** and **1.7.3 / API 57
 
 ### Authentication and transport
 
-Default authentication prompts with `input()` and secure `getpass()`, then passes `HTTPBasicAuth` explicitly through retrieval to the client. Reject a blank username, an empty password, a username containing a colon, credentials outside Requests' Latin-1 encoding, EOF and unavailable secure input. Echoed-password fallback is forbidden.
+Basic authentication uses `input()` for the username and secure `getpass()` for the password. The CLI passes `HTTPBasicAuth` explicitly through retrieval. Check blank values, colon in the username, control characters and the required Latin-1 encoding before issuing a request. An interactive user can correct invalid input locally. EOF, unavailable secure input and Ctrl+C end credential entry. Credentials are held in memory for the run and redacted from logs.
 
-Credentials remain in runtime memory: no password arguments, TOML credentials, .env, Credential Manager, persisted tokens or credential logs. Python cannot guarantee immediate string erasure. To select Token authentication set `auth = "token"`. The CLI checks the named process variable (default `INVENTREE_API_TOKEN`) first. If absent, an interactive console can supply a hidden token using getpass. CI or redirected non-interactive execution without the variable fails with code 2. Blank or malformed tokens fail locally. Server rejection returns code 3. No mode switching occurs. For automation inject the secret into the job process only, as described in the [user guide](../README.md). Library callers can supply a runtime token or use the environment without prompting.
+In Token mode the CLI reads the configured process variable, default `INVENTREE_API_TOKEN`, before offering a hidden prompt in an interactive console. A rejected token can be replaced through secure input without writing the environment variable. Non-interactive Token mode requires a valid local token. Library callers supply credentials or use the environment without interactive acquisition.
+
+After a confirmed initial credential rejection, the CLI offers up to three server attempts in total, each with a fresh HTTP session. Basic offers the previous username as the default and requests a new hidden password. Press Enter to retain the username or type another. Local corrections consume no server attempt. The retry budget is independent of HTTP retries and the CLI keeps the configured authentication mode. Three rejected attempts or a rejected token in non-interactive execution yields code 3. Cancellation in the credential prompt yields code 2.
+
+The first successful protected category response confirms authentication and hands its payload to category retrieval. The CLI never probes usernames or authenticates with a separate request. Any access failure after a category page was accepted aborts retrieval under the current credentials. When the server supplies an explicit rejection, use a generic Basic message for unknown usernames and incorrect passwords. Recognized token diagnostics include invalid, expired and revoked tokens. A bare 401, an unrecognized detail or a challenge alone is ambiguous and yields an authentication diagnostic without prompting again. An explicit MFA restriction identifies an unsupported method for that account. Permission failures never prompt for new credentials. See [DRF authentication](https://raw.githubusercontent.com/encode/django-rest-framework/3.16.1/rest_framework/authentication.py) and [InvenTree token validation](https://git.invenhost.com/inventree/InvenTree/commit/04c1a73697d8fc825434a3bd50331aa7a68b1316).
 
 Use HTTPS. Explicit HTTP sends credentials without encryption. The HTTPS adapter creates a [truststore.SSLContext](https://truststore.readthedocs.io/en/latest/) for the session with required certificate and hostname checks. Windows uses its native certificate store, including trusted enterprise roots distributed by Group Policy. No global SSL injection, private CA bundle, trust-store edits or insecure fallback occurs. A public or private CA must be trusted by the operating system. On verification failure check the configured hostname, validity dates, local clock, server chain and Windows trust policy. Diagnostics use nested exception types and certificate codes where available. Unknown causes remain generic. Authenticated redirects are refused. The client disables implicit environment/netrc authentication and environment proxy/TLS overrides, clears cookies, closes responses and closes its session. Errors must not expose Authorization headers, credentials, response bodies or redirect secrets.
 
@@ -179,7 +325,7 @@ Do not download all Parts and discard those outside scope. No separate parameter
 
 Accept unpaginated arrays or paginated `results`/`next` responses with optional count. Follow all pages; reject malformed structures, duplicate records, repeated/cyclic URLs, inconsistent counts and empty intermediate pages. Next-page URLs must retain the API origin and endpoint. All three Part filters must occur exactly once with unchanged values. Query reordering cannot bypass cycle checks.
 
-Retry HTTP `429`, `500`, `502`, `503`, `504` up to the configured retries after the initial attempt. Respect valid Retry-After seconds/dates with a 60-second maximum; excessive delays fail. Otherwise use bounded exponential backoff. Connection/TLS/timeouts and 401/403 fail immediately. Authentication, permission, HTTP, pagination and unsupported response errors never mean an empty dataset.
+Retry HTTP `429`, `500`, `502`, `503`, `504` up to the configured retries after the initial attempt. Respect valid Retry-After seconds/dates with a 60-second maximum; excessive delays fail. Otherwise use bounded exponential backoff. DNS, TCP, connection and read timeouts, and TLS failures have separate diagnostics. HTTP 429 reports throttling, 500 reports an internal server error and 502/503/504 report temporary unavailability. These failures never trigger a credential prompt. Authentication, permission, HTTP, pagination and unsupported response errors never mean an empty dataset.
 
 ## Data retrieval and source validation
 
@@ -201,9 +347,9 @@ InvenTree applies category parameters and inheritance to concrete Parts. Consume
 
 An unreadable, corrupt or unsupported existing library or an unreliable model enumeration is fatal. Check global IPNs, parameter ownership, template metadata and ordinary values on the entire source. Ambiguous assignments, unrepresentable relative paths, conflicting exported models and schema conflicts are also fatal. Retrieval, SQLite verification and publication safeguards apply even when other Parts were skipped.
 
-Stage 4 reports the counts of successfully indexed libraries and models by kind. Exclusion warnings and the final summary group issues by cause and count each skipped Part once by PK. A skipped category counts only when it had source Parts and all were excluded. Each model issue and each skipped category adds one warning. The log includes Part PK, IPN, category path, parameter, original reference, library path, requested name, cause and case-only matches where available. Category records include the name, full path, source count and reason.
+Stage 5 reports the counts of successfully indexed libraries and models by kind. Exclusion warnings and the final summary group issues by cause and count each skipped Part once by PK. A skipped category counts only when it had source Parts and all were excluded. Each model issue and each skipped category adds one warning. The log includes Part PK, IPN, category path, parameter, original reference, library path, cause and case-only matches where available. Category records include the name, full path, source count and reason.
 
-`validate` reports exportable rows and tables, then verifies the eligible snapshot in memory. `sync` reports rows actually published. A successful sync with exclusions returns 0 and prints `[WARNING] Synchronization completed with warnings.` The new snapshot replaces the previous one in full. Skipped Parts, columns unique to them and tables with no eligible Parts disappear. If no Part qualifies anywhere, both commands fail with code 2 before SQLite generation and the existing database stays untouched.
+`validate` reports exportable rows and tables, then verifies the eligible snapshot in memory. `sync` reports rows actually published. A successful sync with exclusions returns 0 and prints `[WARNING]  Synchronization completed with warnings.` The new snapshot replaces the previous one in full. Skipped Parts, columns unique to them and tables with no eligible Parts disappear. If no Part qualifies anywhere, both commands fail with code 2 before SQLite generation and the existing database stays untouched.
 
 ## Category and schema processing
 
@@ -299,7 +445,7 @@ With the standard layout, `Diodes:MiniMELF` produces `MiniMELF` in `Footprint Re
 
 The pinned [pyAltiumLib 0.8.1](https://pypi.org/project/pyaltiumlib/) runtime dependency reads the catalog of each referenced `.SchLib` or `.PcbLib` using `pyaltiumlib.read()` and `list_parts()`. The utility owns the read-only stream and closes it even if parsing fails. A cache keyed by model kind and resolved path stores only model names and a case-folded lookup for diagnostics. It is discarded when the export finishes. Only explicitly referenced libraries are loaded, with one parser invocation per cache key, including failed parses.
 
-The index checks the reader's header and declared model count, the OLE model storage count and container diagnostics. Missing count metadata, duplicate names or an incomplete enumeration stop publication. Known warnings about unsupported drawing records can be logged when the catalog remains valid. Other structural or unclassified parser warnings fail validation. Stage 4 keeps its component progress and records bounded diagnostics for each library in the run log.
+The index checks the reader's header and declared model count, the OLE model storage count and container diagnostics. Missing count metadata, duplicate names or an incomplete enumeration stop publication. Known warnings about unsupported drawing records can be logged when the catalog remains valid. Other structural or unclassified parser warnings fail validation. Stage 5 keeps its component progress and records bounded diagnostics for each library in the run log.
 
 Validation covers name membership and the integrity of the catalog used for that check. Its coverage depends on the library formats and naming encodings supported by the pinned reader. Check graphics, pin types, pads, placement, 3D models and electrical or mechanical compatibility in the design workflow.
 
@@ -386,7 +532,7 @@ The [Windows workflow](../../.github/workflows/inventree-sync-windows.yml) uses 
 
 Ordinary tests use anonymized fixtures and mocks without production credentials, live InvenTree, ODBC or Altium. Local TLS tests use a temporary private CA trusted only within a test context, plus untrusted and mismatched certificates. No Windows root is installed. They cover HTTP/auth/pagination/retries, nested metadata/scope, mixed schemas/exclusions, model references/paths, text/units, direct writer validation, lock/sidecar failures, previous snapshot preservation, configuration, CLI, console and build policies. Library-reader mocks cover cache reuse, incomplete catalogs, access errors and parser diagnostics. Integration tests index the repository libraries in read-only mode and check representative canonical names.
 
-Real executable tests are opt-in outside builds with `--sync-executable <absolute-exe-path>`; see [tests/conftest.py](tests/conftest.py). They use disposable layouts/unrelated cwd, missing/invalid config, help/errors, loopback TLS rejection, real secure input, logs, console colors, progress and terminal/Explorer scenarios. They copy representative libraries into a disposable layout and check exact name export, case mismatch and a fatal unreadable catalog. Never use production credentials or modify tracked outputs. Report platform prerequisite skips. Native ODBC integration belongs to the [setup-odbc suite](../setup-odbc/README.md#verification).
+Real executable tests are opt-in outside builds with `--sync-executable <absolute-exe-path>`; see [tests/conftest.py](tests/conftest.py). They use disposable layouts/unrelated cwd, missing/invalid config, help/errors, loopback TLS rejection, real secure Basic and Token retries, structured logs, console colors, live waiting and measured progress, and terminal/Explorer scenarios. They copy representative libraries into a disposable layout and check exact name export, case mismatch and a fatal unreadable catalog. Never use production credentials or modify tracked outputs. Report platform prerequisite skips. Native ODBC integration belongs to the [setup-odbc suite](../setup-odbc/README.md#verification).
 
 ## Error handling and exit codes
 

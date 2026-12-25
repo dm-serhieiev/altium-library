@@ -111,25 +111,25 @@ def parse_model_ref(value: str, kind: ModelKind) -> ModelRef:
         raise ModelReferenceError(f"Unsupported model kind {kind!r}; expected symbol or footprint")
     context = f"invalid {kind} reference {value!r}"
     if not isinstance(value, str) or value.count(":") != 1:
-        raise ModelReferenceError(f"{context}: expected '<library>:<model>' with exactly one colon")
+        raise ModelReferenceError("expected '<library>:<model>' with exactly one colon", context=context)
     library, model = value.split(":")
     if _REFERENCE_CONTROLS.search(value):
-        raise ModelReferenceError(f"{context}: control characters or invalid Unicode")
+        raise ModelReferenceError("control characters or invalid Unicode", context=context)
     if not model.strip():
-        raise ModelReferenceError(f"{context}: model name is empty")
+        raise ModelReferenceError("model name is empty", context=context)
     if _WINDOWS_FILENAME_INVALID.intersection(library):
-        raise ModelReferenceError(f"{context}: library must be a Windows file basename without a path")
+        raise ModelReferenceError("library must be a Windows file basename without a path", context=context)
 
     extension = ".SchLib" if kind == "symbol" else ".PcbLib"
     if "." in library:
         if not library.endswith(extension):
-            raise ModelReferenceError(f"{context}: expected library extension {extension}")
+            raise ModelReferenceError(f"expected library extension {extension}", context=context)
         library = library[:-len(extension)]
     if not library.strip() or library in {".", ".."}:
-        raise ModelReferenceError(f"{context}: library must have a nonempty file basename")
+        raise ModelReferenceError("library must have a nonempty file basename", context=context)
     # Windows reserves device names even when followed by spaces and an extension.
     if _WINDOWS_DEVICE_NAME.fullmatch(library.partition(".")[0].rstrip(" ")):
-        raise ModelReferenceError(f"{context}: library uses a reserved Windows device name")
+        raise ModelReferenceError("library uses a reserved Windows device name", context=context)
     return ModelRef(kind, library + extension, model)
 
 
@@ -177,19 +177,13 @@ def _required_ref(
         available = sorted(pk for pk, template in templates.items() if template.name == name)
         if not available:
             raise _MissingAssignment(f"missing required ParameterTemplate {name!r}")
-        raise _MissingAssignment(f"template pks={available} name={name!r}: missing parameter assignment")
+        raise _MissingAssignment(f"missing parameter assignment for {name!r}")
     if len(matches) != 1:
-        pks = sorted(p.template_pk for p in matches)
-        raise ExportValidationError(f"ambiguous required ParameterTemplate name={name!r}, template pks={pks}")
+        raise ExportValidationError(f"ambiguous required ParameterTemplate name={name!r}")
     parameter = matches[0]
-    template = templates[parameter.template_pk]
-    source = f"template pk={template.pk} units={template.units!r}, parameter pk={parameter.pk}"
     if parameter.data is None or not parameter.data.strip():
-        raise _MissingAssignment(f"{source}: required model reference is empty")
-    try:
-        return parse_model_ref(parameter.data, kind)
-    except ModelReferenceError as exc:
-        raise ModelReferenceError(f"{source}: {exc}") from None
+        raise _MissingAssignment("Required model reference is empty.")
+    return parse_model_ref(parameter.data, kind)
 
 
 def _ordinary_values(
@@ -207,8 +201,10 @@ def _ordinary_values(
         except ExportValidationError as exc:
             issues.append(ValidationIssue(
                 part, path, "Invalid parameter values",
-                f"template pk={template.pk} name={template.name!r}, units={template.units!r}: {exc}",
-                template.name, parameter.data, "Check the scalar value and template units in InvenTree.",
+                str(exc), template.name, parameter.data, "Check the scalar value and template units in InvenTree.",
+                technical_details=(f"template pk={template.pk} name={template.name!r}, units={template.units!r}, "
+                                   f"parameter pk={parameter.pk}"),
+                template_pks=(template.pk,), parameter_pks=(parameter.pk,), template_units=template.units,
             ))
     return values
 
@@ -246,19 +242,43 @@ class _ModelChecks:
         name = "Altium " + kind.title()
         matches = [p for pk, p in parameters.items() if templates[pk].name == name]
         value = matches[0].data if len(matches) == 1 else None
+        template_pks = tuple(sorted(p.template_pk for p in matches))
+        parameter_pks = tuple(sorted(p.pk for p in matches))
+        details = None
+        if len(matches) == 1:
+            details = f"template pk={matches[0].template_pk}, parameter pk={matches[0].pk}"
+        elif matches:
+            details = (f"Template PKs: {sorted(p.template_pk for p in matches)}. "
+                       f"Parameter PKs: {sorted(p.pk for p in matches)}.")
+        else:
+            available = sorted(pk for pk, template in templates.items() if template.name == name)
+            template_pks = tuple(available)
+            details = f"Available template PKs: {available}" if available else None
         try:
             ref = _required_ref(name, kind, templates, matches)
         except (_MissingAssignment, ModelReferenceError) as exc:
             problem = "Invalid model references" if isinstance(exc, ModelReferenceError) else "Missing Altium parameters"
-            self.exclusions.append(ValidationIssue(part, path, problem, str(exc), name, value,
-                                                   f"Set one {name} assignment as Library:Model."))
+            assignment_problem = None
+            if isinstance(exc, _MissingAssignment):
+                assignment_problem = "empty" if matches else (
+                    "missing-assignment" if template_pks else "missing-template"
+                )
+            self.exclusions.append(ValidationIssue(
+                part, path, problem, str(exc), name, value, f"Set one {name} assignment as Library:Model.",
+                technical_details=details, template_pks=template_pks, parameter_pks=parameter_pks,
+                assignment_problem=assignment_problem,
+                report_reason=exc.reason if isinstance(exc, ModelReferenceError) else None,
+            ))
             return None
         except ExportValidationError as exc:
-            self.issues.append(ValidationIssue(part, path, "Ambiguous Altium parameters", str(exc), name))
+            self.issues.append(ValidationIssue(part, path, "Ambiguous Altium parameters", str(exc), name,
+                                               technical_details=details,
+                                               template_pks=template_pks, parameter_pks=parameter_pks))
             return None
 
         assert value is not None
         key = (kind, ref.library_filename)
+        filename = (self.layout.symbols_dir if kind == "symbol" else self.layout.footprints_dir) / ref.library_filename
         if key not in self.paths:
             try:
                 filename, relative = _library_paths(ref, self.layout)
@@ -270,23 +290,28 @@ class _ModelChecks:
             self.exclusions.append(ValidationIssue(
                 part, path, "Missing library files", "Missing library file", name, value,
                 "Check the library directory and the assigned library basename.", expected_path=result.path,
+                requested_model=ref.model_name, technical_details=details, template_pks=template_pks, parameter_pks=parameter_pks,
             ))
             return None
         if isinstance(result, ExportValidationError):
             problem = "Library parsing failures" if isinstance(result, LibraryParsingError) else "Library path errors"
-            self.issues.append(ValidationIssue(part, path, problem, str(result), name, value))
+            self.issues.append(ValidationIssue(part, path, problem, str(result), name, value,
+                                               expected_path=filename, requested_model=ref.model_name,
+                                               technical_details=details,
+                                               template_pks=template_pks, parameter_pks=parameter_pks))
             return None
         if ref.model_name not in result.index.names:
             candidates = result.index.case_matches(ref.model_name)
-            model = f"{kind.title()} {ref.model_name!r} in library {result.index.path}"
             if candidates:
                 problem = "Model name case mismatches"
-                reason = f"Model name case mismatch for {model}. Canonical name(s): {', '.join(map(repr, candidates))}."
+                reason = "Model name case mismatch. Use the exact canonical spelling."
             else:
                 problem = f"Missing {kind}s"
-                reason = f"{model} was not found."
+                reason = f"The specified {kind} was not found in the assigned library."
             self.exclusions.append(ValidationIssue(
                 part, path, problem, reason, name, value, "Check the exact model name in the assigned library.",
+                expected_path=result.index.path, requested_model=ref.model_name, canonical_names=candidates,
+                technical_details=details, template_pks=template_pks, parameter_pks=parameter_pks,
             ))
             return None
         return _ResolvedModel(ref, result.relative, value)
@@ -311,6 +336,7 @@ def prepare_tables(
     dataset: PreparedDataset, layout: LibraryLayout, *,
     progress: Callable[[int, int], None] | None = None,
     library_indexes: LibraryIndexes | None = None,
+    interrupted: Callable[[tuple[ValidationIssue, ...], Exclusions], None] | None = None,
 ) -> PreparedTables:
     """Return a verified selection or fail without exposing an incomplete result."""
     category_pks = validate_source_groups(dataset)
@@ -319,33 +345,38 @@ def prepare_tables(
     eligible: dict[int, tuple[Part, ...]] = {}
     fields: dict[int, dict[str, str | None]] = {}
     processed = 0
-    for pk in category_pks:
-        path = dataset.tree.full_path(pk)
-        parts = dataset.groups[pk]
-        selected = []
-        for part in sorted(parts, key=lambda item: item.pk):
-            parameters = dataset.parameters[part.pk]
-            symbol = checks.resolve("symbol", part, path, parameters, dataset.templates)
-            footprint = checks.resolve("footprint", part, path, parameters, dataset.templates)
-            values = _ordinary_values(part, parameters, path, dataset.templates, issues)
-            if symbol and footprint:
-                checks.register(part, path, symbol)
-                checks.register(part, path, footprint)
-                selected.append(part)
-                fields[part.pk] = {
-                    "IPN": part.ipn, "Library Ref": symbol.ref.model_name, "Library Path": symbol.path,
-                    "Footprint Ref": footprint.ref.model_name, "Footprint Path": footprint.path,
-                    "InvenTree PK": str(part.pk), **values,
-                }
-            processed += 1
-            if progress:
-                progress(processed, len(dataset.parts))
-        if selected:
-            eligible[pk] = tuple(selected)
+    try:
+        for pk in category_pks:
+            path = dataset.tree.full_path(pk)
+            parts = dataset.groups[pk]
+            selected = []
+            for part in sorted(parts, key=lambda item: item.pk):
+                parameters = dataset.parameters[part.pk]
+                symbol = checks.resolve("symbol", part, path, parameters, dataset.templates)
+                footprint = checks.resolve("footprint", part, path, parameters, dataset.templates)
+                values = _ordinary_values(part, parameters, path, dataset.templates, issues)
+                if symbol and footprint:
+                    checks.register(part, path, symbol)
+                    checks.register(part, path, footprint)
+                    selected.append(part)
+                    fields[part.pk] = {
+                        "IPN": part.ipn, "Library Ref": symbol.ref.model_name, "Library Path": symbol.path,
+                        "Footprint Ref": footprint.ref.model_name, "Footprint Path": footprint.path,
+                        "InvenTree PK": str(part.pk), **values,
+                    }
+                processed += 1
+                if progress:
+                    progress(processed, len(dataset.parts))
+            if selected:
+                eligible[pk] = tuple(selected)
 
-    checks.report_conflicts()
-    issues.extend(table_name_issues(dataset.tree, eligible))
-    schemas = schemas_for_groups(dataset, eligible, issues)
+        checks.report_conflicts()
+        issues.extend(table_name_issues(dataset.tree, eligible))
+        schemas = schemas_for_groups(dataset, eligible, issues)
+    except (Exception, KeyboardInterrupt):
+        if interrupted:
+            interrupted(tuple(issues), Exclusions(tuple(checks.exclusions)))
+        raise
     skipped = {issue.part.pk for issue in checks.exclusions}
     excluded_categories = tuple(
         ExcludedCategory(dataset.tree.categories[pk], dataset.tree.full_path(pk), len(dataset.groups[pk]))

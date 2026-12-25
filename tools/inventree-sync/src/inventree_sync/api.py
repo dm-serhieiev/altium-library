@@ -1,6 +1,7 @@
 """Read-only HTTP transport with typed iterators and complete pagination."""
 
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import logging
@@ -19,10 +20,19 @@ from .models import Category, Parameter, ParameterTemplate, Part, PartWithParame
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", Category, Part, ParameterTemplate, Parameter, PartWithParameters)
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_HTTP_FAILURES = {
+    429: "Too many requests. Please try again later.",
+    500: "Internal server error.",
+    502: "Server temporarily unavailable.",
+    503: "Server temporarily unavailable.",
+    504: "Server temporarily unavailable.",
+}
+_RETRY_STATUSES = _HTTP_FAILURES.keys()
 
 
 class RetrievalEvents(Protocol):
+    def waiting(self) -> AbstractContextManager[None]: ...
+    def authenticated(self) -> None: ...
     def version(self, label: str, value: str) -> None: ...
     def page(self, endpoint: str, number: int, accepted: int, total: int | None) -> None: ...
     def retry(self, endpoint: str, status: int, attempt: int, delay: float) -> None: ...
@@ -31,6 +41,87 @@ class RetrievalEvents(Protocol):
 
 class APIError(RuntimeError):
     """Transport, authentication or pagination failed; data is incomplete."""
+
+
+class AuthenticationError(APIError):
+    """The server did not accept the configured authentication."""
+
+
+class CredentialRejected(AuthenticationError):
+    """The response specifically identified a rejected credential."""
+
+    def __init__(self, endpoint: str, status: int, reason: str, *, initial: bool):
+        self.status = status
+        self.reason = reason
+        self.initial = initial
+        context = "" if initial else " Retrieval was interrupted after authentication."
+        super().__init__(f"GET {endpoint}: HTTP {status}. {reason}{context}")
+
+
+class AuthorizationError(APIError):
+    """The required resource was denied."""
+
+
+def validate_basic_username(username: str) -> None:
+    if not isinstance(username, str) or not username.strip() or ":" in username:
+        raise ConfigError("Username must be nonempty and must not contain a colon")
+    _validate_basic_text(username)
+
+
+def _validate_basic_text(value: str) -> None:
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
+        raise ConfigError("Basic credentials must not contain control characters")
+    try:
+        value.encode("latin-1")
+    except UnicodeError:
+        raise ConfigError("Credentials cannot be encoded by Requests HTTPBasicAuth") from None
+
+
+def validate_basic(auth: HTTPBasicAuth | None) -> None:
+    if not isinstance(auth, HTTPBasicAuth):
+        raise ConfigError("Basic Authentication requires HTTPBasicAuth credentials")
+    validate_basic_username(auth.username)
+    if not isinstance(auth.password, str) or not auth.password.strip():
+        raise ConfigError("Password must not be blank")
+    _validate_basic_text(auth.password)
+
+
+def _access_error(response: requests.Response, endpoint: str, method: str, *, initial: bool) -> APIError:
+    status = response.status_code
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    detail = detail.casefold().rstrip(".") if isinstance(detail, str) else ""
+    context = f"GET {endpoint}: HTTP {status}."
+    # Compare known server diagnostics. A challenge or a status alone cannot
+    # distinguish rejected credentials from an omitted or disabled scheme.
+    if detail == "unsupported authentication method":
+        return AuthenticationError(f"{context} The server does not accept the selected authentication method.")
+    if method == "basic":
+        if detail in {"invalid username/password", "invalid username or password"}:
+            return CredentialRejected(endpoint, status, "Invalid username or password.", initial=initial)
+        if detail == "inve-w20: password authentication not allowed due to mfa":
+            return AuthenticationError(
+                f"{context} The server does not accept the selected authentication method because it requires MFA."
+            )
+    elif detail in {"invalid token", "token has been revoked", "token has expired"}:
+        reason = {
+            "invalid token": "API token was rejected.",
+            "token has been revoked": "API token was rejected because it was revoked.",
+            "token has expired": "API token was rejected because it expired.",
+        }[detail]
+        return CredentialRejected(endpoint, status, reason, initial=initial)
+    if detail == "multi-factor authentication must be enabled for this account":
+        return AuthenticationError(f"{context} Multi-factor authentication must be enabled for this account.")
+    if detail == "user inactive or deleted":
+        return AuthenticationError(f"{context} The account is inactive or unavailable. Check with the administrator.")
+    if status == 403 and detail != "authentication credentials were not provided":
+        return AuthorizationError(f"{context} Insufficient permissions to access the required API resource.")
+    return AuthenticationError(
+        f"{context} Authentication was not accepted. Check the selected method and whether the server received the credentials."
+    )
 
 
 def _retry_delay(retry_after: str | None, attempt: int) -> float:
@@ -65,20 +156,12 @@ class InvenTreeClient:
         self.events = events
         self._versions: dict[str, str] = {}
         self.settings = settings
+        self._accepted_page = False
+        self._authenticated = False
         if settings.auth == "basic":
             if token is not None:
                 raise ConfigError("Do not supply a token with Basic authentication")
-            if not isinstance(auth, HTTPBasicAuth) or not isinstance(auth.username, str) or not auth.username.strip() or ":" in auth.username:
-                raise ConfigError("Basic Authentication requires a nonempty username without a colon")
-            if not isinstance(auth.password, str) or not auth.password.strip():
-                raise ConfigError("Basic Authentication requires a nonempty password")
-            if any(ord(c) < 32 or ord(c) == 127 for c in auth.username + auth.password):
-                raise ConfigError("Basic credentials must not contain control characters")
-            try:
-                auth.username.encode("latin-1")
-                auth.password.encode("latin-1")
-            except UnicodeError:
-                raise ConfigError("Credentials cannot be encoded by Requests HTTPBasicAuth") from None
+            validate_basic(auth)
             self._auth = auth
             self._headers = {}
         else:
@@ -145,38 +228,42 @@ class InvenTreeClient:
 
     def _get_json(self, url: str, endpoint: str) -> object:
         for attempt in range(self.settings.retries + 1):
+            waiting = getattr(self.events, "waiting", nullcontext)
             try:
-                response = self._session.get(
-                    url,
-                    headers=dict(self._headers),
-                    auth=self._auth,
-                    timeout=(self.settings.connect_timeout, self.settings.read_timeout),
-                    verify=True,
-                    allow_redirects=False,
-                )
+                with waiting():
+                    response = self._session.get(
+                        url,
+                        headers=dict(self._headers),
+                        auth=self._auth,
+                        timeout=(self.settings.connect_timeout, self.settings.read_timeout),
+                        verify=True,
+                        allow_redirects=False,
+                    )
             except (requests.RequestException, OSError) as exc:
                 raise APIError(network_error(exc)) from None
             try:
-                self._versions_from(response)
                 status = response.status_code
-                if status == 401:
-                    challenge = response.headers.get("WWW-Authenticate", "")
-                    if isinstance(challenge, str) and challenge.lower().startswith(("digest ", "negotiate", "bearer ")) and self.settings.auth == "basic":
-                        raise APIError(f"GET {endpoint}: HTTP 401, server requires an authentication method unsupported by Basic mode")
-                    raise APIError(f"GET {endpoint}: HTTP 401, authentication failed. Check credentials and whether server policy allows the selected method.")
-                if status == 403:
-                    raise APIError(f"GET {endpoint}: HTTP 403, insufficient permissions for this operation")
+                if status in (401, 403):
+                    raise _access_error(response, endpoint, self.settings.auth, initial=not self._accepted_page)
                 if status in _RETRY_STATUSES and attempt < self.settings.retries:
                     delay = _retry_delay(response.headers.get("Retry-After"), attempt)
                 elif status != 200:
                     # Never display response bodies, redirect locations or request headers.
-                    reason = "server error" if 500 <= status < 600 else "unexpected HTTP response"
-                    raise APIError(f"GET {endpoint}: HTTP {status}, {reason}. No complete dataset available.")
+                    reason = _HTTP_FAILURES.get(status, "Unexpected HTTP response.")
+                    raise APIError(f"GET {endpoint}: HTTP {status}. {reason} No complete dataset available.")
                 else:
+                    self._versions_from(response)
                     try:
-                        return response.json()
+                        payload = response.json()
                     except ValueError:
+                        # An accepted JSON response belongs to retrieval even
+                        # when its payload cannot be decoded.
+                        media = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                        if media == "application/json" or media.endswith("+json"):
+                            self._notify_authenticated()
                         raise APIError(f"GET {endpoint}: malformed JSON") from None
+                    self._notify_authenticated()
+                    return payload
             finally:
                 response.close()
                 self._session.cookies.clear()
@@ -186,6 +273,13 @@ class InvenTreeClient:
                 logger.warning("GET %s: HTTP %d; retry %d", endpoint, status, attempt + 1)
             time.sleep(delay)
         raise AssertionError("Retry loop exhausted unexpectedly")
+
+    def _notify_authenticated(self) -> None:
+        if not self._authenticated:
+            self._authenticated = True
+            notify = getattr(self.events, "authenticated", None)
+            if notify:
+                notify()
 
     def _page_url(
         self, value: str, current: str, endpoint: str, filters: dict[str, str]
@@ -269,6 +363,7 @@ class InvenTreeClient:
                 raise APIError(f"GET {endpoint}: incomplete/inconsistent pagination count")
             if next_url in visited:
                 raise APIError(f"GET {endpoint}: repeated/cyclic pagination")
+            self._accepted_page = True
             if self.events:
                 self.events.page(endpoint, len(visited), len(seen_pks), total)
             url = next_url
